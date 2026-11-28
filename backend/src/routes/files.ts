@@ -59,6 +59,16 @@ function forceRequested(req: FastifyRequest): boolean {
   return String((req.query as any)?.force ?? '') === '1'
 }
 
+/**
+ * Версия сессии пользователя для медиа-токенов. `null` — пользователя нет.
+ * Смена пароля увеличивает `token_version`, поэтому старые ссылки на файлы
+ * перестают работать, как и обычные Bearer-токены.
+ */
+function sessionTokenVersion(userId: number): number | null {
+  const row = db.prepare('SELECT token_version FROM users WHERE id = ?').get(userId) as any
+  return row ? Number(row.token_version ?? 0) : null
+}
+
 function streamInline(reply: FastifyReply, req: FastifyRequest, filePath: string, contentType: string): FastifyReply {
   const stat = fs.statSync(filePath)
   reply.header('Accept-Ranges', 'bytes')
@@ -120,7 +130,11 @@ async function mediaAuth(
     try {
       const payload = app.jwt.verify(t) as any
       if (payload && kinds.includes(String(payload.kind)) && payload.id === (req.params as any).id) {
-        return Number(payload.sub)
+        const ownerId = Number(payload.sub)
+        const currentVersion = Number.isInteger(ownerId) ? sessionTokenVersion(ownerId) : null
+        if (currentVersion !== null && Number(payload.tv ?? 0) === currentVersion) {
+          return ownerId
+        }
       }
     } catch {
       /* fallthrough */
@@ -334,7 +348,10 @@ export async function filesRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as any
     const node = getNode(userId, id)
     if (!node || node.type !== 'file' || node.deletedAt) return fail(reply, 404, 'Файл не найден')
-    const token = app.jwt.sign({ sub: String(userId), kind: 'stream', id }, { expiresIn: '12h' })
+    const token = app.jwt.sign(
+      { sub: String(userId), kind: 'stream', id, tv: sessionTokenVersion(userId) ?? 0 },
+      { expiresIn: '12h' }
+    )
     return { url: `/api/files/${id}/stream?t=${token}` }
   })
 
@@ -371,12 +388,13 @@ export async function filesRoutes(app: FastifyInstance): Promise<void> {
     const body = (req.body || {}) as any
     const ids: string[] = Array.isArray(body?.ids) ? body.ids : []
     const urls: Record<string, string> = {}
+    const tv = sessionTokenVersion(userId) ?? 0
     for (const id of ids) {
       const node = getNode(userId, id)
       if (node && node.type === 'file' && !node.deletedAt) {
         const kind = classify(node.name, node.mimeType).kind
         if (kind === 'image' || kind === 'video' || kind === 'audio') {
-          const token = app.jwt.sign({ sub: String(userId), kind: 'thumb', id }, { expiresIn: '12h' })
+          const token = app.jwt.sign({ sub: String(userId), kind: 'thumb', id, tv }, { expiresIn: '12h' })
           urls[id] = `/api/files/${id}/thumbnail?t=${token}`
         }
       }
@@ -427,7 +445,10 @@ export async function filesRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as any
     const node = getNode(userId, id)
     if (!node || node.type !== 'file' || node.deletedAt) return fail(reply, 404, 'Файл не найден')
-    const token = app.jwt.sign({ sub: String(userId), kind: 'cover', id }, { expiresIn: '12h' })
+    const token = app.jwt.sign(
+      { sub: String(userId), kind: 'cover', id, tv: sessionTokenVersion(userId) ?? 0 },
+      { expiresIn: '12h' }
+    )
     return { url: `/api/files/${id}/cover?t=${token}` }
   })
 
@@ -466,7 +487,10 @@ export async function filesRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as any
     const node = getNode(userId, id)
     if (!node || node.type !== 'file' || node.deletedAt) return fail(reply, 404, 'Файл не найден')
-    const token = app.jwt.sign({ sub: String(userId), kind: 'download', id }, { expiresIn: '12h' })
+    const token = app.jwt.sign(
+      { sub: String(userId), kind: 'download', id, tv: sessionTokenVersion(userId) ?? 0 },
+      { expiresIn: '12h' }
+    )
     return { url: `/api/files/${id}/download?t=${token}` }
   })
 
@@ -606,6 +630,8 @@ export async function filesRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as any
     const node = getNode(userId, id)
     if (!node) return fail(reply, 404, 'Не найдено')
+    // Живой узел удаляем только через корзину: прямой вызов не должен обходить 30-дневный запас.
+    if (!node.deletedAt) return fail(reply, 409, 'Сначала переместите файл в корзину')
     try {
       permanentDelete(userId, id)
     } catch (err) {

@@ -11,6 +11,8 @@ import {
   normalizeBannerZoom,
 } from '../banner-settings.js'
 import { normalizeAccentId } from '../accent-settings.js'
+import { normalizeHeroMode, parseHeroMode } from '../hero-settings.js'
+import { normalizeProgressStyle, parseProgressStyle } from '../progress-settings.js'
 
 const USERNAME_RE = /^[a-zA-Z0-9_.-]{3,32}$/
 const SESSION_TTL = '30d'
@@ -40,6 +42,8 @@ function publicUser(row: any) {
     bannerZoom: normalizeBannerZoom(row.banner_zoom),
     bannerCrop: normalizeBannerCrop(row.banner_crop),
     accentId: normalizeAccentId(row.accent_id),
+    heroMode: normalizeHeroMode(row.hero_mode),
+    progressStyle: normalizeProgressStyle(row.progress_style),
   }
 }
 
@@ -101,6 +105,9 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     const username = String(body?.username ?? '').trim()
     const password = String(body?.password ?? '')
 
+    // Ограничиваем длину до scrypt: иначе 16-МБ «пароль» заставляет хешировать мегабайты.
+    if (password.length > 128) return fail(reply, 401, 'Неверный логин или пароль')
+
     const row = db.prepare('SELECT * FROM users WHERE username = ?').get(username) as any
     // Проверяем хеш даже для неизвестного логина, иначе существование аккаунта видно по времени ответа
     const passwordOk = await verifyPassword(password, row?.password_hash ?? DUMMY_PASSWORD_HASH)
@@ -119,20 +126,47 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     return { user: publicUser(row) }
   })
 
-  // Личные настройки пользователя (сейчас — только акцентная тема).
+  // Личные настройки пользователя: акцентная тема и блок на главной.
   app.patch('/api/auth/preferences', { preHandler: requireAuth }, async (req, reply) => {
     const id = Number((req as any).user?.sub)
     const body = req.body as any
 
-    if (body?.accentId === undefined) return fail(reply, 400, 'Нет настроек для сохранения')
+    const hasAccent = body?.accentId !== undefined
+    const hasHero = body?.heroMode !== undefined
+    const hasProgress = body?.progressStyle !== undefined
+    if (!hasAccent && !hasHero && !hasProgress) return fail(reply, 400, 'Нет настроек для сохранения')
 
-    const accentId = normalizeAccentId(body.accentId)
-    if (!accentId) return fail(reply, 400, 'Неизвестная акцентная тема')
-
-    const row = db.prepare('SELECT id FROM users WHERE id = ?').get(id) as any
+    const row = db.prepare('SELECT id, is_admin FROM users WHERE id = ?').get(id) as any
     if (!row) return fail(reply, 404, 'Пользователь не найден')
 
-    db.prepare('UPDATE users SET accent_id = ? WHERE id = ?').run(accentId, id)
+    let accentId: string | null = null
+    if (hasAccent) {
+      accentId = normalizeAccentId(body.accentId)
+      if (!accentId) return fail(reply, 400, 'Неизвестная акцентная тема')
+    }
+
+    let heroMode: string | null = null
+    if (hasHero) {
+      heroMode = parseHeroMode(body.heroMode)
+      if (!heroMode) return fail(reply, 400, 'Неизвестный блок на главной')
+      // Мониторинг сервера — только админ: у обычного пользователя там баннер или стекло.
+      if (heroMode === 'stats' && row.is_admin !== 1) {
+        return fail(reply, 403, 'Мониторинг сервера доступен администратору')
+      }
+    }
+
+    let progressStyle: string | null = null
+    if (hasProgress) {
+      progressStyle = parseProgressStyle(body.progressStyle)
+      if (!progressStyle) return fail(reply, 400, 'Неизвестный стиль индикатора')
+    }
+
+    if (accentId) db.prepare('UPDATE users SET accent_id = ? WHERE id = ?').run(accentId, id)
+    if (heroMode) db.prepare('UPDATE users SET hero_mode = ? WHERE id = ?').run(heroMode, id)
+    if (progressStyle) {
+      db.prepare('UPDATE users SET progress_style = ? WHERE id = ?').run(progressStyle, id)
+    }
+
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as any
     return { user: publicUser(updated) }
   })

@@ -82,14 +82,19 @@
       </div>
       <!-- Баннер: чистая картинка без надписей и без кликабельности -->
       <div class="m3-hero-image-card m3-hero-image-card--static m3-reveal" :style="{ '--i': 1 }">
-        <BannerTile
-          v-if="bannerUrl"
-          :url="bannerUrl"
-          :fit="bannerFit"
-          :position="bannerPosition"
-          :crop="bannerCrop"
-          :zoom="bannerZoom"
-        />
+        <ServerStatsTile v-if="heroMode === 'stats'" :shape="progressStyle" />
+        <template v-else>
+          <BannerTile
+            v-if="bannerUrl"
+            :url="bannerUrl"
+            :fit="bannerFit"
+            :position="bannerPosition"
+            :crop="bannerCrop"
+            :zoom="bannerZoom"
+            @error="onBannerError"
+          />
+          <HeroPlaceholder v-else :loading="bannerLoading" />
+        </template>
       </div>
     </div>
     <v-alert
@@ -119,7 +124,7 @@
         </div>
         <div class="min-width-0 flex-grow-1">
           <div class="d-flex align-center justify-space-between gap-2 mb-0.5">
-            <span class="text-body-2 font-weight-medium text-on-surface-variant">Занято хранилища</span>
+            <span class="text-body-2 font-weight-medium text-on-surface-variant">{{ storageTitle }}</span>
             <span v-if="storageDir" class="storage-dir text-caption text-on-surface-variant" :title="storageDir">
               {{ storageDir }}
             </span>
@@ -133,10 +138,12 @@
               size="16"
               :color="storage.available ? 'on-surface-variant' : 'warning'"
             ></v-icon>
-            <span v-if="storage.available" class="text-body-2 text-on-surface-variant text-truncate">
-              Свободно на диске: {{ formatBytes(storage.diskFree) }} из {{ formatBytes(storage.diskTotal) }}
+            <span
+              class="text-body-2 text-truncate"
+              :class="storage.available ? 'text-on-surface-variant' : 'text-warning'"
+            >
+              {{ storageHint }}
             </span>
-            <span v-else class="text-body-2 text-warning text-truncate">Диск не подключён</span>
           </div>
         </div>
       </div>
@@ -424,9 +431,17 @@ import { startPinDrag, endPinDrag, draggingPin } from '@/store/pins'
 import { currentUser } from '@/store/auth'
 import FileCard from '@/components/FileCard.vue'
 import BannerTile from '@/components/BannerTile.vue'
+import ServerStatsTile from '@/components/ServerStatsTile.vue'
+import HeroPlaceholder from '@/components/HeroPlaceholder.vue'
 import { useThumbs } from '@/composables/useThumbs'
 import { isAudio } from '@/utils/preview'
-import type { BannerFit, BannerPosition } from '@/utils/banner'
+import {
+  STATIC_SHAPE_COOKIE,
+  STATIC_SHAPE_CLOVER,
+  STATIC_SHAPE_SUNNY,
+  STATIC_SHAPE_PILL,
+} from '@/utils/m3shapes'
+import type { BannerFit, BannerInfo, BannerPosition } from '@/utils/banner'
 import {
   listFiles,
   listFavorites,
@@ -443,6 +458,7 @@ import {
   moveNode,
   type NodeItem,
   type StorageInfo,
+  type ProgressStyle,
   ApiError,
 } from '@/api'
 import { formatBytes, fileIcon, fileColor } from '@/utils/format'
@@ -452,12 +468,112 @@ const stack = ref<{ id: string | null; name: string }[]>([{ id: null, name: 'Г�
 const items = ref<NodeItem[]>([])
 const recent = ref<NodeItem[]>([])
 const favoritesCount = ref(0)
-const storage = ref<StorageInfo>({ used: 0, quota: 0, percent: 0, available: true, diskTotal: 0, diskFree: 0, reservedByOthers: 0, availableTotal: 0 })
-const bannerUrl = ref<string | null>(null)
-const bannerFit = ref<BannerFit>('contain')
-const bannerPosition = ref<BannerPosition>('50% 50%')
-const bannerCrop = ref<string | null>(null)
-const bannerZoom = ref(1)
+const storage = ref<StorageInfo>({ used: 0, quota: 0, capacity: 0, remaining: 0, percent: 0, available: true, diskTotal: 0, diskFree: 0, reservedByOthers: 0, availableTotal: 0 })
+
+/* ── Баннер: кеш в localStorage, чтобы при обновлении страницы не мелькало стекло ── */
+const BANNER_CACHE_TTL = 6 * 60 * 60 * 1000
+interface CachedBanner extends BannerInfo {
+  url: string
+  at: number
+}
+
+function bannerCacheKey(): string {
+  return `yanicloud_banner_${currentUser.value?.id ?? 'anon'}`
+}
+
+function clearBannerCache(): void {
+  try {
+    localStorage.removeItem(bannerCacheKey())
+  } catch {
+    /* localStorage может быть недоступен */
+  }
+}
+
+function readBannerCache(): CachedBanner | null {
+  try {
+    const raw = localStorage.getItem(bannerCacheKey())
+    if (!raw) return null
+    const c = JSON.parse(raw) as any
+    if (!c || typeof c.url !== 'string' || !c.url) return null
+    if (Date.now() - Number(c.at ?? 0) > BANNER_CACHE_TTL) {
+      clearBannerCache()
+      return null
+    }
+    return {
+      at: Number(c.at ?? 0),
+      url: c.url,
+      fit: c.fit === 'cover' ? 'cover' : 'contain',
+      position: (typeof c.position === 'string' ? c.position : '50% 50%') as BannerPosition,
+      crop: typeof c.crop === 'string' ? c.crop : null,
+      zoom: Number.isFinite(Number(c.zoom)) ? Number(c.zoom) : 1,
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeBannerCache(info: BannerInfo): void {
+  if (!info.url) {
+    clearBannerCache()
+    return
+  }
+  try {
+    localStorage.setItem(
+      bannerCacheKey(),
+      JSON.stringify({
+        at: Date.now(),
+        url: info.url,
+        fit: info.fit,
+        position: info.position,
+        crop: info.crop ?? null,
+        zoom: info.zoom ?? 1,
+      })
+    )
+  } catch {
+    /* кеш не критичен */
+  }
+}
+
+const cachedBanner = readBannerCache()
+const bannerUrl = ref<string | null>(cachedBanner?.url ?? null)
+const bannerFit = ref<BannerFit>(cachedBanner?.fit ?? 'contain')
+const bannerPosition = ref<BannerPosition>(cachedBanner?.position ?? '50% 50%')
+const bannerCrop = ref<string | null>(cachedBanner?.crop ?? null)
+const bannerZoom = ref(cachedBanner?.zoom ?? 1)
+const bannerLoading = ref(!cachedBanner)
+let bannerRetry = false
+
+function applyBannerInfo(info: BannerInfo, resetRetry = true): void {
+  bannerUrl.value = info.url
+  bannerFit.value = info.fit
+  bannerPosition.value = info.position
+  bannerCrop.value = info.crop ?? null
+  bannerZoom.value = info.zoom ?? 1
+  bannerLoading.value = false
+  if (resetRetry) bannerRetry = false
+  if (info.url) writeBannerCache(info)
+  else clearBannerCache()
+}
+
+/**
+ * Баннер из кеша мог протухнуть (у ссылки 12-часовой токен). Один раз
+ * запрашиваем свежую ссылку; если и она не открылась — оставляем стекло.
+ */
+function onBannerError(): void {
+  clearBannerCache()
+  bannerUrl.value = null
+  if (bannerRetry) {
+    bannerLoading.value = false
+    return
+  }
+  bannerRetry = true
+  getBannerInfo()
+    .then((info) => applyBannerInfo(info, false))
+    .catch(() => {
+      bannerLoading.value = false
+    })
+}
+
 const loading = ref(true)
 const error = ref('')
 const loadedFolderKey = ref('')
@@ -475,6 +591,11 @@ const snackColor = ref('primary')
 const fileInput = ref<HTMLInputElement>()
 const currentFolderId = computed(() => stack.value[stack.value.length - 1].id)
 const isRoot = computed(() => stack.value.length === 1)
+const isAdmin = computed(() => !!currentUser.value?.isAdmin)
+const heroMode = computed(() => (isAdmin.value && currentUser.value?.heroMode === 'stats' ? 'stats' : 'banner'))
+const progressStyle = computed<ProgressStyle>(() =>
+  currentUser.value?.progressStyle === 'flat' ? 'flat' : 'wavy'
+)
 const breadcrumb = computed(() =>
   stack.value.map((s, i) => ({ title: s.name, index: i }))
 )
@@ -488,24 +609,39 @@ const greeting = computed(() => {
   return 'Добрый вечер'
 })
 const storageDir = computed(() => ((storage.value as any).dir as string | undefined) ?? '')
+const hasQuota = computed(() => storage.value.quota > 0)
+
+/**
+ * Квота — прямо в знаменателе. Без квоты показываем максимум, который доступен
+ * именно этому пользователю: свободное место на диске + его собственные файлы.
+ * Свободное место уже исключает чужие файлы YaniCloud и данные других контейнеров.
+ */
 const storagePercent = computed(() => {
-  if (storage.value.quota > 0) return Math.min(100, (storage.value.used / storage.value.quota) * 100)
-  if (storage.value.availableTotal > 0) return Math.min(100, (storage.value.used / storage.value.availableTotal) * 100)
-  return 0
+  const capacity = storage.value.capacity
+  if (capacity <= 0) return 0
+  return Math.min(100, (storage.value.used / capacity) * 100)
 })
 const storagePercentLabel = computed(() => {
   const p = displayPercent.value
   if (p > 0 && p < 1) return `${p.toFixed(1)}%`
   return `${Math.round(p)}%`
 })
+const storageTitle = computed(() => (hasQuota.value ? 'Занято из квоты' : 'Максимум доступно'))
 const storageLabel = computed(() => {
-  if (storage.value.quota > 0) return `${formatBytes(storage.value.used)} из ${formatBytes(storage.value.quota)}`
-  // availableTotal = свободное место на диске + свои файлы, то есть реально доступная ёмкость.
-  // Без диска знаменателя нет — показываем только занятое, чтобы не было «16 ГБ из 0 Б».
-  if (storage.value.availableTotal > 0) {
-    return `${formatBytes(storage.value.used)} из ${formatBytes(storage.value.availableTotal)}`
+  if (hasQuota.value) return `${formatBytes(storage.value.used)} из ${formatBytes(storage.value.quota)}`
+  if (storage.value.available && storage.value.capacity > 0) return formatBytes(storage.value.capacity)
+  return `Занято ${formatBytes(storage.value.used)}`
+})
+const storageHint = computed(() => {
+  if (!storage.value.available) {
+    return hasQuota.value
+      ? `Диск не подключён · свободно по квоте: ${formatBytes(storage.value.remaining)}`
+      : 'Диск не подключён'
   }
-  return formatBytes(storage.value.used)
+  if (hasQuota.value) {
+    return `Свободно по квоте: ${formatBytes(storage.value.remaining)} · на диске: ${formatBytes(storage.value.diskFree)}`
+  }
+  return `Свободно на диске: ${formatBytes(storage.value.remaining)} · ваши файлы: ${formatBytes(storage.value.used)}`
 })
 
 /* ── Плавный «догоняющий» прогресс хранилища ──────────────────────────── */
@@ -528,44 +664,6 @@ watch(
   },
   { immediate: true }
 )
-/* ──────────────────────────────────────────────────────────────────────────
-   СТАТИЧЕСКАЯ ГЕОМЕТРИЯ ФИГУР MATERIAL 3 (БЕЗ ИСКАЖЕНИЯ РАЗМЕРА)
-   Генерируется один раз с идеальными пропорциями. Само движение — медленное,
-   спокойное вращение и плавание всех 4 фигур через GPU CSS-анимации.
-   ────────────────────────────────────────────────────────────────────────── */
-function createStaticM3ShapePath(
-  cx: number,
-  cy: number,
-  baseR: number,
-  lobes: number,
-  lobeDepth: number,
-  rotation = 0
-): string {
-  const numPts = 96
-  const pts: [number, number][] = []
-  for (let i = 0; i < numPts; i++) {
-    const a = (i / numPts) * Math.PI * 2
-    const r = baseR * (1 + Math.cos(a * lobes + rotation) * lobeDepth)
-    pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r])
-  }
-  const len = pts.length
-  const startMidX = (pts[len - 1][0] + pts[0][0]) * 0.5
-  const startMidY = (pts[len - 1][1] + pts[0][1]) * 0.5
-  let d = `M ${startMidX.toFixed(2)} ${startMidY.toFixed(2)}`
-  for (let i = 0; i < len; i++) {
-    const p0 = pts[i]
-    const p1 = pts[(i + 1) % len]
-    const midX = (p0[0] + p1[0]) * 0.5
-    const midY = (p0[1] + p1[1]) * 0.5
-    d += ` Q ${p0[0].toFixed(2)} ${p0[1].toFixed(2)} ${midX.toFixed(2)} ${midY.toFixed(2)}`
-  }
-  return d + ' Z'
-}
-// Центры фигур в системе координат 600x420
-const STATIC_SHAPE_COOKIE = createStaticM3ShapePath(525, 86, 184, 8, 0.068, 0.2)
-const STATIC_SHAPE_CLOVER = createStaticM3ShapePath(490, 352, 146, 4, 0.11, 0.6)
-const STATIC_SHAPE_SUNNY = createStaticM3ShapePath(425, 206, 90, 12, 0.058, 0.1)
-const STATIC_SHAPE_PILL = createStaticM3ShapePath(556, 224, 54, 4, 0.088, 0.8)
 /* ──────────────────────────────────────────────────────────────────────────
    DRAG & DROP: ПЕРЕТАСКИВАНИЕ КАРТОЧЕК (ФАЙЛОВ И ПАПОК) МЕЖДУ ПАПКАМИ
    — Чистый скруглённый фантом перетаскивания (без чёрных квадратных углов).
@@ -823,16 +921,23 @@ function notify(text: string, color = 'primary'): void {
   snackColor.value = color
   snackbar.value = true
 }
+/** Номер последней загрузки: ответ старого запроса не должен перетирать новый каталог. */
+let loadSeq = 0
 async function load(): Promise<void> {
-  const folderKey = currentFolderId.value ?? 'root'
+  const seq = ++loadSeq
+  const folderId = currentFolderId.value
+  const folderKey = folderId ?? 'root'
   const isFolderChange = loadedFolderKey.value !== folderKey
   if (isFolderChange) loading.value = true
   error.value = ''
   try {
-    items.value = await listFiles(currentFolderId.value)
+    const list = await listFiles(folderId)
+    if (seq !== loadSeq) return
+    items.value = list
     if (isRoot.value) {
       // Статистика хранилища не должна ломать список файлов, если диск отключён
       const [favs, rec, st] = await Promise.allSettled([listFavorites(), listRecent(), getStorage()])
+      if (seq !== loadSeq) return
       if (favs.status === 'fulfilled') favoritesCount.value = favs.value.length
       if (rec.status === 'fulfilled') recent.value = rec.value
       if (st.status === 'fulfilled') {
@@ -840,22 +945,23 @@ async function load(): Promise<void> {
       } else {
         storage.value = { ...storage.value, available: false, diskTotal: 0, diskFree: 0 }
       }
-      getBannerInfo()
-        .then((info) => {
-          bannerUrl.value = info.url
-          bannerFit.value = info.fit
-          bannerPosition.value = info.position
-          bannerCrop.value = info.crop ?? null
-          bannerZoom.value = info.zoom ?? 1
-        })
-        .catch(() => undefined)
+      if (heroMode.value === 'banner') {
+        getBannerInfo()
+          .then((info) => {
+            if (seq !== loadSeq) return
+            applyBannerInfo(info)
+          })
+          .catch(() => {
+            if (seq === loadSeq) bannerLoading.value = false
+          })
+      }
     }
     loadThumbs([...items.value, ...recent.value])
     loadedFolderKey.value = folderKey
   } catch (e) {
-    error.value = e instanceof ApiError ? e.message : 'Ошибка соединения'
+    if (seq === loadSeq) error.value = e instanceof ApiError ? e.message : 'Ошибка соединения'
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 function scrollMainTop(): void {
@@ -970,6 +1076,8 @@ async function upload(files: File[]): Promise<void> {
     notify(`Загружено файлов: ${uploaded.length}`)
     await load()
   } catch (e) {
+    // При 507/обрыве часть файлов могла успеть загрузиться — показываем актуальный список.
+    await load()
     notify(e instanceof ApiError ? e.message : 'Ошибка загрузки', 'error')
   } finally {
     uploading.value = false

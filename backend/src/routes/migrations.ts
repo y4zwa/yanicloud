@@ -379,6 +379,8 @@ export async function recoverMigrations(): Promise<void> {
   }
   for (const name of entries) {
     if (!name.endsWith('.json')) continue
+    // root-move.json — маркер общего хранилища, а не файл пользователя (у него нет userId/keys).
+    if (path.join(MARKER_DIR, name) === ROOT_MARKER) continue
     const file = path.join(MARKER_DIR, name)
     let marker: MigrationMarker
     try {

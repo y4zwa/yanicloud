@@ -215,6 +215,8 @@ test('LRCLIB выключается в админке, старый кэш из 
 
   const on = await json('PUT', '/api/admin/settings', { lyricsOnline: true }, adminToken)
   assert.equal(on.json().lyricsOnline, true)
+  // permanent теперь требует корзину: живой узел так удалить нельзя
+  await json('DELETE', `/api/files/${song.id}`, undefined, adminToken)
   await json('DELETE', `/api/files/${song.id}/permanent`, undefined, adminToken)
 })
 

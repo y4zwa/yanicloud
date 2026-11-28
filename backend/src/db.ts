@@ -27,6 +27,8 @@ db.exec(`
     is_admin INTEGER NOT NULL DEFAULT 0,
     banner INTEGER NOT NULL DEFAULT 0,
     token_version INTEGER NOT NULL DEFAULT 0,
+    hero_mode TEXT NOT NULL DEFAULT 'banner',
+    progress_style TEXT NOT NULL DEFAULT 'wavy',
     created_at INTEGER NOT NULL
   );
 
@@ -101,6 +103,14 @@ if (!userCols.some((c) => c.name === 'banner_crop')) {
 // NULL = пользователь ещё не выбирал акцентную тему (см. accent-settings.ts)
 if (!userCols.some((c) => c.name === 'accent_id')) {
   db.exec('ALTER TABLE users ADD COLUMN accent_id TEXT')
+}
+// Что показывать справа на главной: баннер или мониторинг сервера (см. hero-settings.ts)
+if (!userCols.some((c) => c.name === 'hero_mode')) {
+  db.exec("ALTER TABLE users ADD COLUMN hero_mode TEXT NOT NULL DEFAULT 'banner'")
+}
+// Форма индикатора нагрузки в мониторинге (см. progress-settings.ts)
+if (!userCols.some((c) => c.name === 'progress_style')) {
+  db.exec("ALTER TABLE users ADD COLUMN progress_style TEXT NOT NULL DEFAULT 'wavy'")
 }
 
 const nodeCols = db.prepare('PRAGMA table_info(nodes)').all() as any[]

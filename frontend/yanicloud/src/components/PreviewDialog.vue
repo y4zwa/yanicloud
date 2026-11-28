@@ -93,9 +93,12 @@ const iframeLoading = ref(true)
 const textContent = ref('')
 const error = ref('')
 
+/** Номер открытия: при быстром листании старый URL/текст не должен перетереть новый. */
+let previewSeq = 0
 watch(
   previewNode,
   async (n) => {
+    const seq = ++previewSeq
     if (!n) return
     kind.value = previewKind(n.name, n.mimeType)
     url.value = ''
@@ -104,14 +107,21 @@ watch(
     loading.value = true
     iframeLoading.value = kind.value === 'pdf' || kind.value === 'office'
     try {
-      url.value = await getStreamUrl(n.id)
+      const streamUrl = await getStreamUrl(n.id)
+      if (seq !== previewSeq) return
+      url.value = streamUrl
       if (kind.value === 'text') {
-        textContent.value = await fetchTextPreview(url.value)
+        const text = await fetchTextPreview(streamUrl)
+        if (seq !== previewSeq) return
+        textContent.value = text
       }
     } catch (e) {
+      if (seq !== previewSeq) return
       error.value = e instanceof ApiError ? e.message : 'Не удалось открыть файл'
+      // Без этого PDF/office с упавшим stream-url показывали вечный спиннер.
+      iframeLoading.value = false
     } finally {
-      loading.value = false
+      if (seq === previewSeq) loading.value = false
     }
   },
   { immediate: true }

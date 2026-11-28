@@ -1,10 +1,12 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import type { FastifyInstance } from 'fastify'
 import {
   db,
   setSetting,
   resolveFilesDir,
+  resolveUserFilesDir,
   ensureStorageDir,
   getDefaultQuota,
   lyricsOnlineEnabled,
@@ -45,6 +47,96 @@ function removeEmptyDir(dir: string | null): void {
   } catch {
     /* не пустой или уже удалён — не трогаем */
   }
+}
+
+interface CpuTimes {
+  total: number
+  idle: number
+}
+
+function readCpuTimes(): CpuTimes | null {
+  try {
+    const line = fs.readFileSync('/proc/stat', 'utf8').split('\n', 1)[0]
+    if (!line.startsWith('cpu ')) return null
+    const fields = line.trim().split(/\s+/).slice(1).map(Number)
+    if (fields.length < 4 || fields.some((n) => !Number.isFinite(n))) return null
+    const total = fields.reduce((sum, n) => sum + n, 0)
+    // idle + iowait: оба означают, что процессор не работал
+    const idle = fields[3] + (fields[4] ?? 0)
+    return { total, idle }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Реальная загрузка CPU за короткое окно. Load average на простаивающей машине
+ * всегда 0.00 и выглядит как «статистика умерла», поэтому считаем дельту /proc/stat.
+ */
+async function sampleCpuPercent(): Promise<number | null> {
+  const first = readCpuTimes()
+  if (!first) return null
+  await new Promise((resolve) => setTimeout(resolve, 180))
+  const second = readCpuTimes()
+  if (!second) return null
+  const total = second.total - first.total
+  const idle = second.idle - first.idle
+  if (total <= 0) return null
+  return Math.min(100, Math.max(0, Math.round(((total - idle) / total) * 100)))
+}
+
+/** Текущая частота CPU в МГц (средняя по логическим ядрам), если ядро её отдаёт. */
+function cpuFrequencyMhz(): number | null {
+  try {
+    const values = [...fs.readFileSync('/proc/cpuinfo', 'utf8').matchAll(/^cpu MHz\s*:\s*([\d.]+)/gm)]
+      .map((m) => Number(m[1]))
+      .filter((n) => Number.isFinite(n) && n > 0)
+    if (!values.length) return null
+    return Math.round(values.reduce((sum, n) => sum + n, 0) / values.length)
+  } catch {
+    return null
+  }
+}
+
+/** Температура пакета CPU из thermal_zone (x86_pkg_temp/coretemp), если доступна. */
+function cpuTemperatureC(): number | null {
+  try {
+    for (const zone of fs.readdirSync('/sys/class/thermal')) {
+      if (!zone.startsWith('thermal_zone')) continue
+      const base = path.join('/sys/class/thermal', zone)
+      const type = fs.readFileSync(path.join(base, 'type'), 'utf8').trim().toLowerCase()
+      if (!/(x86_pkg_temp|coretemp|cpu|soc)/.test(type)) continue
+      const raw = Number(fs.readFileSync(path.join(base, 'temp'), 'utf8').trim())
+      if (Number.isFinite(raw) && raw > 0) return Math.round(raw / 1000)
+    }
+  } catch {
+    /* не Linux или thermal недоступен */
+  }
+  return null
+}
+
+/** Физические ядра отдельно от потоков (SMT). На i3-7100T это 2 ядра / 4 потока. */
+function physicalCores(logical: number): number {
+  try {
+    const info = fs.readFileSync('/proc/cpuinfo', 'utf8')
+    const pairs = new Set<string>()
+    for (const block of info.split('\n\n')) {
+      const physical = /^physical id\s*:\s*(.+)$/m.exec(block)?.[1].trim()
+      const core = /^core id\s*:\s*(.+)$/m.exec(block)?.[1].trim()
+      if (physical !== undefined && core !== undefined) pairs.add(`${physical}:${core}`)
+    }
+    if (pairs.size > 0) return pairs.size
+    const perSocket = [...info.matchAll(/^cpu cores\s*:\s*(\d+)/gm)]
+      .map((m) => Number(m[1]))
+      .filter((n) => Number.isInteger(n) && n > 0)
+    if (perSocket.length > 0) {
+      const sockets = new Set([...info.matchAll(/^physical id\s*:\s*(.+)$/gm)].map((m) => m[1].trim()))
+      return Math.max(...perSocket) * Math.max(1, sockets.size)
+    }
+  } catch {
+    /* не Linux — считаем по логическим */
+  }
+  return logical
 }
 
 export async function adminRoutes(app: FastifyInstance): Promise<void> {
@@ -131,6 +223,8 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
     const updates: string[] = []
     const params: any[] = []
 
+    // 1. Проверяем всё до записи в БД: иначе при ошибке миграции ответ будет 400,
+    //    а квота/пароль/isAdmin уже изменятся.
     if (body?.quotaBytes !== undefined && body?.quotaBytes !== null && body?.quotaBytes !== '') {
       const q = Number(body.quotaBytes)
       if (Number.isNaN(q) || q < 0) return fail(reply, 400, 'Некорректная квота')
@@ -150,13 +244,41 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
       params.push(makeAdmin ? 1 : 0)
     }
 
+    let passwordHash: string | null = null
     if (body?.password !== undefined && body?.password !== null && body?.password !== '') {
       const password = String(body.password)
       if (password.length < 6 || password.length > 128) {
         return fail(reply, 400, 'Пароль должен быть от 6 до 128 символов')
       }
+      passwordHash = await hashPassword(password)
+    }
+
+    let targetPath: string | null = row.storage_path ?? null
+    const storageChanged = body?.storagePath !== undefined
+    if (storageChanged) {
+      targetPath = body.storagePath === null ? null : String(body.storagePath).trim() || null
+      if (targetPath === (row.storage_path ?? null)) {
+        // путь не изменился — миграция не нужна
+      } else if (isMigrationActive(id)) {
+        return fail(reply, 409, 'Для этого пользователя уже выполняется миграция, дождитесь завершения')
+      }
+    }
+
+    // 2. Запускаем миграцию. Если она не стартовала, в БД ещё ничего не записано.
+    let migration: MigrationJob | null = null
+    if (storageChanged && targetPath !== (row.storage_path ?? null)) {
+      try {
+        migration = await startUserMigration(id, targetPath)
+      } catch (err: any) {
+        if (isStorageError(err)) throw err
+        return fail(reply, 400, err?.message ?? 'Не удалось запустить миграцию')
+      }
+    }
+
+    // 3. Применяем изменения пользователя.
+    if (passwordHash !== null) {
       updates.push('password_hash = ?')
-      params.push(await hashPassword(password))
+      params.push(passwordHash)
       // Смена пароля должна выкинуть старые сессии этого пользователя
       updates.push('token_version = token_version + 1')
     }
@@ -164,22 +286,6 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
     if (updates.length > 0) {
       params.push(id)
       db.prepare(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`).run(...params)
-    }
-
-    let migration: MigrationJob | null = null
-    if (body?.storagePath !== undefined) {
-      const targetPath = body.storagePath === null ? null : String(body.storagePath).trim() || null
-      if (targetPath !== (row.storage_path ?? null)) {
-        if (isMigrationActive(id)) {
-          return fail(reply, 409, 'Для этого пользователя уже выполняется миграция, дождитесь завершения')
-        }
-        try {
-          migration = await startUserMigration(id, targetPath)
-        } catch (err: any) {
-          if (isStorageError(err)) throw err
-          return fail(reply, 400, err?.message ?? 'Не удалось запустить миграцию')
-        }
-      }
     }
 
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as any
@@ -207,9 +313,76 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
       if (String((req.query as any)?.force ?? '') !== '1' || !isStorageError(err)) throw err
       console.warn(`[admin] пользователь ${id} удалён без удаления файлов: хранилище недоступно`)
     }
+    // Баннеры лежат не в узлах и каскадом не удаляются — иначе остаются сиротами в data/.
+    fs.rmSync(path.join(config.dataDir, `banner-${id}.jpg`), { force: true })
+    fs.rmSync(path.join(config.dataDir, `banner-${id}.gif`), { force: true })
     forgetMigrationJob(id)
     db.prepare('DELETE FROM users WHERE id = ?').run(id)
     return { ok: true }
+  })
+
+  // ---------- мониторинг сервера ----------
+
+  app.get('/api/admin/server-stats', { preHandler: requireAdmin }, async (req) => {
+    const userId = userIdOf(req)
+    const percent = (used: number, total: number): number =>
+      total > 0 ? Math.min(100, Math.max(0, Math.round((used / total) * 100))) : 0
+
+    const threads = os.cpus().length || 1
+    const cores = physicalCores(threads)
+    const [load1, load5, load15] = os.loadavg()
+    const cpuSample = await sampleCpuPercent()
+    const cpuMhz = cpuFrequencyMhz()
+    const cpuTempC = cpuTemperatureC()
+    const memoryTotal = os.totalmem()
+    const memoryFree = os.freemem()
+    const memoryUsed = Math.max(0, memoryTotal - memoryFree)
+
+    // Показываем диск, на котором реально лежат файлы этого админа.
+    const dir = resolveUserFilesDir(userId)
+    let disk = { total: 0, free: 0 }
+    let available = true
+    try {
+      ensureStorageDir(dir)
+      disk = diskInfo(dir)
+    } catch (err) {
+      if (!isStorageError(err)) throw err
+      available = false
+    }
+    const diskUsed = Math.max(0, disk.total - disk.free)
+
+    return {
+      // В контейнере os.hostname() — это ID контейнера, поэтому имя задаётся снаружи.
+      hostname: process.env.SERVER_NAME?.trim() || os.hostname(),
+      uptime: os.uptime(),
+      cpu: {
+        // cores — логические CPU (для совместимости), physicalCores — реальные ядра.
+        cores: threads,
+        physicalCores: cores,
+        threads,
+        load1,
+        load5,
+        load15,
+        percent: cpuSample ?? percent(load1, threads),
+        source: cpuSample === null ? 'load' : 'proc',
+        mhz: cpuMhz,
+        tempC: cpuTempC,
+      },
+      memory: {
+        total: memoryTotal,
+        used: memoryUsed,
+        free: memoryFree,
+        percent: percent(memoryUsed, memoryTotal),
+      },
+      disk: {
+        path: dir,
+        total: disk.total,
+        used: diskUsed,
+        free: disk.free,
+        percent: percent(diskUsed, disk.total),
+        available,
+      },
+    }
   })
 
   // ---------- диски ----------

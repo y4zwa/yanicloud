@@ -266,17 +266,21 @@ const TAGS_PREVIEW = 10
 const hasMoreTags = computed(() => rawTags.value.length > TAGS_PREVIEW)
 const visibleTags = computed(() => (showAllTags.value ? rawTags.value : rawTags.value.slice(0, TAGS_PREVIEW)))
 
+let loadSeq = 0
 async function load(): Promise<void> {
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
   details.value = null
   showAllTags.value = false
   try {
-    details.value = await getFileDetails(props.node.id)
+    const data = await getFileDetails(props.node.id)
+    if (seq !== loadSeq) return
+    details.value = data
   } catch (e: any) {
-    error.value = e?.message || 'Не удалось получить подробности'
+    if (seq === loadSeq) error.value = e?.message || 'Не удалось получить подробности'
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 

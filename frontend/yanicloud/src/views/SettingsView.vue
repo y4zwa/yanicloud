@@ -74,6 +74,62 @@
         отмечается, какая часть останется в кадре.
       </div>
       <input ref="bannerInput" type="file" accept="image/*" style="display: none" @change="onBannerPick" />
+
+      <template v-if="isAdmin">
+        <v-divider class="my-8 border-opacity-10" color="outline-variant"></v-divider>
+        <h3 class="text-title-medium font-weight-medium text-on-surface mb-4">Блок справа на главной</h3>
+        <div class="hero-mode-options">
+          <button
+            type="button"
+            class="hero-mode-card"
+            :class="{ selected: heroMode === 'banner' }"
+            :disabled="savingHero"
+            @click="chooseHeroMode('banner')"
+          >
+            <v-icon icon="mdi-image-outline" size="26" color="primary"></v-icon>
+            <span class="text-title-medium font-weight-medium text-on-surface">Баннер</span>
+            <span class="text-body-2 text-on-surface-variant">Своя картинка на главной</span>
+          </button>
+          <button
+            type="button"
+            class="hero-mode-card"
+            :class="{ selected: heroMode === 'stats' }"
+            :disabled="savingHero"
+            @click="chooseHeroMode('stats')"
+          >
+            <v-icon icon="mdi-server-outline" size="26" color="primary"></v-icon>
+            <span class="text-title-medium font-weight-medium text-on-surface">Мониторинг</span>
+            <span class="text-body-2 text-on-surface-variant">Процессор, память и диск сервера</span>
+          </button>
+        </div>
+        <div class="text-body-2 text-on-surface-variant mt-3">
+          Мониторинг виден только администратору. Остальные пользователи видят свой баннер или матовое стекло.
+        </div>
+
+        <div class="text-title-medium font-weight-medium text-on-surface mt-6 mb-3">Индикатор нагрузки</div>
+        <div class="progress-style-options">
+          <button
+            type="button"
+            class="hero-mode-card progress-style-card"
+            :class="{ selected: progressStyle === 'wavy' }"
+            :disabled="savingProgress"
+            @click="chooseProgressStyle('wavy')"
+          >
+            <v-icon icon="mdi-sine-wave" size="24" color="primary"></v-icon>
+            <span class="text-title-small font-weight-medium text-on-surface">Волна</span>
+          </button>
+          <button
+            type="button"
+            class="hero-mode-card progress-style-card"
+            :class="{ selected: progressStyle === 'flat' }"
+            :disabled="savingProgress"
+            @click="chooseProgressStyle('flat')"
+          >
+            <v-icon icon="mdi-minus" size="24" color="primary"></v-icon>
+            <span class="text-title-small font-weight-medium text-on-surface">Ровная полоска</span>
+          </button>
+        </div>
+      </template>
     </div>
 
     <!-- ДИАЛОГ: как показывать баннер -->
@@ -438,6 +494,8 @@ import {
   type AdminDisk,
   type StorageInfo,
   type Migration,
+  type HeroMode,
+  type ProgressStyle,
 } from '@/api'
 import BannerTile from '@/components/BannerTile.vue'
 import BannerCropEditor from '@/components/BannerCropEditor.vue'
@@ -451,6 +509,40 @@ import { pulseThemeChange } from '@/utils/motion'
 const isAdmin = computed(() => !!currentUser.value?.isAdmin)
 const vuetifyTheme = useTheme()
 const accentId = ref(getAccentId())
+const heroMode = computed<HeroMode>(() => (currentUser.value?.heroMode === 'stats' ? 'stats' : 'banner'))
+const savingHero = ref(false)
+const progressStyle = computed<ProgressStyle>(() =>
+  currentUser.value?.progressStyle === 'flat' ? 'flat' : 'wavy'
+)
+const savingProgress = ref(false)
+
+async function chooseHeroMode(mode: HeroMode): Promise<void> {
+  if (!isAdmin.value || heroMode.value === mode || savingHero.value) return
+  savingHero.value = true
+  try {
+    const user = await savePreferences({ heroMode: mode })
+    setUser(user)
+    notify(mode === 'stats' ? 'На главной будет мониторинг сервера' : 'На главной будет баннер')
+  } catch (err) {
+    notify(err instanceof ApiError ? err.message : 'Не удалось сохранить', 'error')
+  } finally {
+    savingHero.value = false
+  }
+}
+
+async function chooseProgressStyle(style: ProgressStyle): Promise<void> {
+  if (progressStyle.value === style || savingProgress.value) return
+  savingProgress.value = true
+  try {
+    const user = await savePreferences({ progressStyle: style })
+    setUser(user)
+    notify(style === 'flat' ? 'Индикатор нагрузки: ровная полоска' : 'Индикатор нагрузки: волна')
+  } catch (err) {
+    notify(err instanceof ApiError ? err.message : 'Не удалось сохранить', 'error')
+  } finally {
+    savingProgress.value = false
+  }
+}
 
 function chooseAccent(id: string): void {
   const scheme = setAccentId(id)
@@ -545,7 +637,7 @@ const users = ref<AdminUser[]>([])
 const loadingUsers = ref(false)
 const settings = ref<AdminSettings>({ defaultQuota: 0, storageDir: '', storageAvailable: true, trashRetentionDays: 30, lyricsOnline: true, diskTotal: 0, diskFree: 0, userCount: 0 })
 const savingLyrics = ref(false)
-const ownStorage = ref<StorageInfo>({ used: 0, quota: 0, percent: 0, available: true, diskTotal: 0, diskFree: 0, reservedByOthers: 0, availableTotal: 0 })
+const ownStorage = ref<StorageInfo>({ used: 0, quota: 0, capacity: 0, remaining: 0, percent: 0, available: true, diskTotal: 0, diskFree: 0, reservedByOthers: 0, availableTotal: 0 })
 const disks = ref<AdminDisk[]>([])
 const loadingDisks = ref(false)
 const usingDisk = ref('')
@@ -599,6 +691,7 @@ const snackColor = ref('primary')
 const accountLabel = computed(() => {
   const s = ownStorage.value
   if (s.quota > 0) return `${formatBytes(s.used)} из ${formatBytes(s.quota)}`
+  if (s.capacity > 0) return `Безлимит · доступно ${formatBytes(s.capacity)} · занято ${formatBytes(s.used)}`
   return `Безлимит · занято ${formatBytes(s.used)}`
 })
 
@@ -947,6 +1040,52 @@ onMounted(() => {
   width: 40px;
   height: 40px;
   border-radius: 50%;
+}
+.hero-mode-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.hero-mode-card {
+  flex: 1 1 220px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 18px 20px;
+  border-radius: 24px;
+  border: 1px solid transparent;
+  background: var(--md-sys-color-surface-container-high);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  transition:
+    background-color 0.2s var(--m3-ease-standard),
+    border-color 0.2s var(--m3-ease-standard);
+}
+.hero-mode-card:hover {
+  background: color-mix(in srgb, var(--md-sys-color-primary) 8%, var(--md-sys-color-surface-container-high));
+}
+.hero-mode-card.selected {
+  border-color: var(--md-sys-color-primary);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 12%, var(--md-sys-color-surface-container-high));
+}
+.hero-mode-card:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+.progress-style-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.progress-style-card {
+  flex: 0 1 190px;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 18px;
 }
 .m3-dialog {
   background: var(--md-sys-color-surface-container-high);

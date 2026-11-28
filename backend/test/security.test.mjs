@@ -262,6 +262,49 @@ test('акцентная тема хранится на аккаунте, а н�
   assert.equal(res.statusCode, 401, res.body)
 })
 
+test('блок на главной: мониторинг только у админа, стат-эндпоинт защищён', async () => {
+  const { adminToken, userToken } = await prepare()
+
+  let res = await json('GET', '/api/auth/me', undefined, adminToken)
+  assert.equal(res.json().user.heroMode, 'banner')
+
+  res = await json('PATCH', '/api/auth/preferences', { heroMode: 'stats' }, adminToken)
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(res.json().user.heroMode, 'stats')
+
+  res = await json('PATCH', '/api/auth/preferences', { heroMode: 'stats' }, userToken)
+  assert.equal(res.statusCode, 403, res.body)
+
+  res = await json('PATCH', '/api/auth/preferences', { heroMode: 'banner' }, userToken)
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(res.json().user.heroMode, 'banner')
+
+  res = await json('GET', '/api/auth/me', undefined, adminToken)
+  assert.equal(res.json().user.progressStyle, 'wavy')
+  res = await json('PATCH', '/api/auth/preferences', { progressStyle: 'flat' }, adminToken)
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(res.json().user.progressStyle, 'flat')
+  res = await json('PATCH', '/api/auth/preferences', { progressStyle: 'dotted' }, adminToken)
+  assert.equal(res.statusCode, 400, res.body)
+  res = await json('PATCH', '/api/auth/preferences', { progressStyle: 'wavy' }, adminToken)
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(res.json().user.progressStyle, 'wavy')
+
+  res = await json('GET', '/api/admin/server-stats', undefined, adminToken)
+  assert.equal(res.statusCode, 200, res.body)
+  const stats = res.json()
+  assert.equal(typeof stats.hostname, 'string')
+  assert.equal(typeof stats.cpu.percent, 'number')
+  assert.equal(typeof stats.cpu.physicalCores, 'number')
+  assert.equal(typeof stats.cpu.threads, 'number')
+  assert.equal(typeof stats.memory.percent, 'number')
+  assert.equal(typeof stats.disk.percent, 'number')
+  assert.equal(typeof stats.uptime, 'number')
+
+  res = await json('GET', '/api/admin/server-stats', undefined, userToken)
+  assert.equal(res.statusCode, 403, res.body)
+})
+
 after(async () => {
   await app.close()
   db.close()

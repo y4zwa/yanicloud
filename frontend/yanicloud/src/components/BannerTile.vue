@@ -9,11 +9,12 @@
       <div v-if="fit === 'contain'" class="banner-tile__blur"></div>
       <img
         class="banner-tile__image"
-        :class="{ 'banner-tile__image--crop': !!cropStyle }"
+        :class="{ 'banner-tile__image--crop': !!cropStyle, 'is-loaded': loaded }"
         :src="url"
         alt=""
         :style="cropStyle ?? { objectFit: fit, objectPosition: position }"
         @load="onImageLoad"
+        @error="onImageError"
       />
     </template>
   </div>
@@ -36,9 +37,12 @@ const props = withDefaults(
   { crop: null, zoom: 1 }
 )
 
+const emit = defineEmits<{ (e: 'error'): void }>()
+
 const tileEl = ref<HTMLDivElement | null>(null)
 const box = ref({ w: 0, h: 0 })
 const natural = ref<{ w: number; h: number } | null>(null)
+const loaded = ref(false)
 
 let observer: ResizeObserver | null = null
 
@@ -85,12 +89,19 @@ function onImageLoad(event: Event): void {
   if (img.naturalWidth && img.naturalHeight) {
     natural.value = { w: img.naturalWidth, h: img.naturalHeight }
   }
+  loaded.value = true
+}
+
+function onImageError(): void {
+  loaded.value = false
+  emit('error')
 }
 
 watch(
   () => props.url,
   () => {
     natural.value = null
+    loaded.value = false
   }
 )
 
@@ -116,7 +127,7 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: 0;
   overflow: hidden;
-  background: linear-gradient(135deg, #4f378b 0%, #381e72 45%, #633b48 100%);
+  background: var(--md-sys-color-surface-container-low, #1b1a1f);
   isolation: isolate;
 }
 .banner-tile__blur {
@@ -138,6 +149,11 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.28s var(--m3-ease-standard, ease);
+}
+.banner-tile__image.is-loaded {
+  opacity: 1;
 }
 .banner-tile__image--crop {
   right: auto;

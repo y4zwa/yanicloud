@@ -1,7 +1,12 @@
 <template>
   <v-app class="m3-app-root">
+    <!-- ПРОВЕРКА СЕССИИ: без этого при валидном токене на миг мелькал экран входа -->
+    <div v-if="!authReady" class="app-boot d-flex align-center justify-center">
+      <v-progress-circular indeterminate color="primary" size="44"></v-progress-circular>
+    </div>
+
     <!-- АВТОРИЗАЦИЯ -->
-    <AuthView v-if="!authed" @authed="onAuthed" />
+    <AuthView v-else-if="!authed" @authed="onAuthed" />
 
     <template v-else>
       <!-- M3 Navigation Rail -->
@@ -142,7 +147,7 @@ import AudioPlayerBar from '@/components/AudioPlayerBar.vue'
 import PinnedRail from '@/components/PinnedRail.vue'
 import FileThumb from '@/components/FileThumb.vue'
 import { getToken, me, savePreferences, searchFiles, type NodeItem } from '@/api'
-import { setUser, logout, currentUser } from '@/store/auth'
+import { setUser, logout, currentUser, authReady } from '@/store/auth'
 import { requestOpenFolder, requestGoHome } from '@/store/nav'
 import { openPreview } from '@/store/preview'
 import { lyricsOpen } from '@/store/lyrics'
@@ -205,6 +210,7 @@ const searchQuery = ref('')
 const searchResults = ref<NodeItem[]>([])
 const searching = ref(false)
 let searchTimer: number | undefined
+let searchSeq = 0
 
 function onAuthed(): void {
   authed.value = true
@@ -236,8 +242,15 @@ function doLogout(): void {
   searchQuery.value = ''
 }
 
+/** Сервер ответил 401 (истёк токен, сменили пароль) — возвращаемся на вход. */
+function onUnauthorized(): void {
+  if (authed.value) doLogout()
+}
+
 watch(searchQuery, () => {
   window.clearTimeout(searchTimer)
+  // Ответ на старый запрос не должен перетирать результаты нового.
+  const seq = ++searchSeq
   const q = searchQuery.value.trim()
   if (!q) {
     searchResults.value = []
@@ -247,12 +260,14 @@ watch(searchQuery, () => {
   searching.value = true
   searchTimer = window.setTimeout(async () => {
     try {
-      searchResults.value = await searchFiles(q)
-      loadThumbs(searchResults.value)
+      const items = await searchFiles(q)
+      if (seq !== searchSeq) return
+      searchResults.value = items
+      loadThumbs(items)
     } catch {
-      searchResults.value = []
+      if (seq === searchSeq) searchResults.value = []
     } finally {
-      searching.value = false
+      if (seq === searchSeq) searching.value = false
     }
   }, 300)
 })
@@ -282,32 +297,36 @@ watch(viewKey, () => {
 
 onMounted(async () => {
   window.addEventListener('keydown', onGlobalKey)
-  if (getToken()) {
-    try {
+  window.addEventListener('yanicloud:unauthorized', onUnauthorized)
+  try {
+    if (getToken()) {
       setUser(await me())
       authed.value = true
-    } catch {
-      logout()
     }
+  } catch {
+    logout()
+  } finally {
+    authReady.value = true
   }
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKey)
+  window.removeEventListener('yanicloud:unauthorized', onUnauthorized)
   smoothScroll?.destroy()
   smoothScroll = null
 })
 </script>
 
 <style>
-/* Подключаем твой любимый шрифт Wix Madefor Display */
-@import url('https://fonts.googleapis.com/css2?family=Wix+Madefor+Display:wght@400;500;600;700;800&display=swap');
+/* Единый шрифт приложения */
+@import url('https://fonts.googleapis.com/css2?family=Nunito:wght@300;400;500;600;700;800;900&display=swap');
 
 html, body {
   overflow: hidden !important;
   margin: 0;
   padding: 0;
-  font-family: 'Wix Madefor Display', sans-serif !important;
+  font-family: 'Nunito', sans-serif !important;
 }
 
 /* Material 3 scrollbars: тонкий скруглённый ползунок без стрелок */
@@ -393,10 +412,17 @@ img {
   --md-sys-elevation-3: 0px 1px 3px 0px rgba(0,0,0,0.3), 0px 4px 8px 3px rgba(0,0,0,0.15);
 }
 
+.app-boot {
+  position: fixed;
+  inset: 0;
+  background-color: var(--md-sys-color-background);
+  z-index: 9999;
+}
+
 .m3-app-root {
   background-color: var(--md-sys-color-background) !important;
   color: var(--md-sys-color-on-surface) !important;
-  font-family: 'Wix Madefor Display', sans-serif !important;
+  font-family: 'Nunito', sans-serif !important;
   height: 100vh;
   width: 100vw;
   overflow: hidden;
@@ -525,6 +551,15 @@ img {
   cursor: pointer;
 }
 .m3-card:hover { background-color: var(--md-sys-color-surface-container-high) !important; }
+/* Информационные плитки не кликабельны: курсор и hover только у действий */
+.m3-hero-card,
+.m3-widget-card--static {
+  cursor: default;
+}
+.m3-hero-card:hover,
+.m3-widget-card--static:hover {
+  background-color: var(--md-sys-color-surface-container) !important;
+}
 .m3-icon-avatar { width: 80px; height: 80px; border-radius: 24px; display: flex; align-items: center; justify-content: center; }
 .m3-icon-avatar.primary-container { background-color: var(--md-sys-color-primary-container); }
 .m3-icon-avatar.surface-variant { background-color: var(--md-sys-color-surface-container-high); }
@@ -586,7 +621,7 @@ img {
   flex: 1;
   height: 440px;
   border-radius: 32px;
-  background: linear-gradient(135deg, #4F378B 0%, #381E72 45%, #633B48 100%);
+  background: var(--md-sys-color-surface-container-low);
   position: relative;
   box-shadow: var(--md-sys-elevation-1);
   overflow: hidden;

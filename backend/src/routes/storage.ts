@@ -27,21 +27,20 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
 
     const reservedByOthers = reservedQuotaBytes(userId)
 
-    // Ёмкость для пользователя без квоты — то, что он реально может занять: свободное место
-    // на диске плюс его собственные файлы. Раньше отдавали весь диск, и рядом с «свободно 384 из 457»
-    // «16 из 457» читалось как ошибка: 73 ГБ заняты не пользователем, а другими данными на диске.
-    // Если пользователю задана квота, знаменателем всё равно будет она (см. percent и фронт).
+    // Без квоты ёмкость пользователя = свободно на диске + его собственные файлы.
+    // Это максимум, который он может занять: всё остальное на диске уже принадлежит
+    // другим пользователям YaniCloud и другим контейнерам.
     const availableTotal = available ? disk.free + used : 0
+    const capacity = quota > 0 ? quota : availableTotal
+    const remaining = quota > 0 ? Math.max(0, quota - used) : available ? disk.free : 0
 
     return {
       used,
       quota,
-      percent:
-        quota > 0
-          ? Math.min(100, Math.round((used / quota) * 100))
-          : availableTotal > 0
-            ? Math.min(100, Math.round((used / availableTotal) * 100))
-            : 0,
+      // capacity — знаменатель для виджета; remaining — сколько можно добавить сейчас.
+      capacity,
+      remaining,
+      percent: capacity > 0 ? Math.min(100, Math.round((used / capacity) * 100)) : 0,
       dir,
       available,
       diskTotal: disk.total,

@@ -1,5 +1,8 @@
 import type { BannerFit, BannerInfo, BannerPosition } from '@/utils/banner'
 
+export type HeroMode = 'banner' | 'stats'
+export type ProgressStyle = 'wavy' | 'flat'
+
 export interface User {
   id: number
   username: string
@@ -12,6 +15,10 @@ export interface User {
   bannerCrop?: string | null
   /** null — пользователь ещё не выбирал акцентную тему */
   accentId?: string | null
+  /** Что показывать справа на главной: баннер или мониторинг сервера (только админ). */
+  heroMode?: HeroMode
+  /** Форма индикатора нагрузки: живая волна или ровная полоска. */
+  progressStyle?: ProgressStyle
 }
 
 export interface AdminUser {
@@ -76,6 +83,10 @@ export interface NodeItem {
 export interface StorageInfo {
   used: number
   quota: number
+  /** Ёмкость пользователя: квота или (для безлимита) свободно на диске + его файлы. */
+  capacity: number
+  /** Сколько пользователь может добавить прямо сейчас. */
+  remaining: number
   percent: number
   dir?: string
   available: boolean
@@ -90,6 +101,38 @@ export type FileMetadata = Record<string, any>
 export interface FileDetails extends NodeItem {
   kind: string
   metadata: FileMetadata
+}
+
+export interface ServerStats {
+  hostname: string
+  uptime: number
+  cpu: {
+    cores: number
+    physicalCores?: number
+    threads?: number
+    load1: number
+    load5: number
+    load15: number
+    percent: number
+    source?: 'load' | 'proc'
+    /** Текущая частота в МГц и температура пакета, если сервер их отдаёт. */
+    mhz?: number | null
+    tempC?: number | null
+  }
+  memory: {
+    total: number
+    used: number
+    free: number
+    percent: number
+  }
+  disk: {
+    path: string
+    total: number
+    used: number
+    free: number
+    percent: number
+    available: boolean
+  }
 }
 
 export interface LyricsWord {
@@ -131,19 +174,22 @@ export function clearToken(): void {
   localStorage.removeItem(TOKEN_KEY)
 }
 
-function authHeaders(): Record<string, string> {
-  const token = getToken()
-  return token ? { Authorization: `Bearer ${token}` } : {}
+/** Сообщает приложению, что сессия кончилась: оно само покажет экран входа. */
+function notifyUnauthorized(): void {
+  clearToken()
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('yanicloud:unauthorized'))
 }
 
 async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
-  const headers: Record<string, string> = { ...authHeaders() }
+  const token = getToken()
+  const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
   if (opts.body && !(opts.body instanceof FormData)) {
     headers['Content-Type'] = 'application/json'
   }
   const res = await fetch(path, { ...opts, headers })
   if (res.status === 401) {
-    clearToken()
+    // Не разлогиниваем, если за время запроса уже вошли другим токеном.
+    if (getToken() === token) notifyUnauthorized()
     throw new ApiError(401, 'Сессия истекла')
   }
   if (!res.ok) {
@@ -191,8 +237,12 @@ export async function me(): Promise<User> {
   return res.user
 }
 
-/** Личные настройки аккаунта (акцентная тема живёт на сервере, а не в браузере). */
-export async function savePreferences(prefs: { accentId?: string }): Promise<User> {
+/** Личные настройки аккаунта (акцент и блок на главной живут на сервере, а не в браузере). */
+export async function savePreferences(prefs: {
+  accentId?: string
+  heroMode?: HeroMode
+  progressStyle?: ProgressStyle
+}): Promise<User> {
   const res = await request<{ user: User }>('/api/auth/preferences', {
     method: 'PATCH',
     body: JSON.stringify(prefs),
@@ -250,6 +300,11 @@ export function uploadFiles(
       if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total)
     }
     xhr.onload = () => {
+      if (xhr.status === 401) {
+        if (getToken() === token) notifyUnauthorized()
+        reject(new ApiError(401, 'Сессия истекла'))
+        return
+      }
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           resolve(JSON.parse(xhr.responseText).files || [])
@@ -355,7 +410,12 @@ export async function getThumbUrls(ids: string[]): Promise<Record<string, string
 }
 
 export async function fetchTextPreview(url: string): Promise<string> {
-  const res = await fetch(url, { headers: authHeaders() })
+  const token = getToken()
+  const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+  if (res.status === 401) {
+    if (getToken() === token) notifyUnauthorized()
+    throw new ApiError(401, 'Сессия истекла')
+  }
   if (!res.ok) throw new ApiError(res.status, 'Ошибка загрузки')
   return res.text()
 }
@@ -420,6 +480,10 @@ export async function adminUpdateSettings(data: {
 export async function adminGetDisks(): Promise<AdminDisk[]> {
   const res = await request<{ disks: AdminDisk[] }>('/api/admin/disks')
   return res.disks
+}
+
+export async function getServerStats(): Promise<ServerStats> {
+  return request<ServerStats>('/api/admin/server-stats')
 }
 
 export async function listPins(): Promise<NodeItem[]> {

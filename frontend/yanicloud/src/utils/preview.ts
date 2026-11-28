@@ -2,7 +2,8 @@ export type PreviewKind = 'image' | 'audio' | 'video' | 'pdf' | 'office' | 'text
 
 const IMAGE = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif', 'tif', 'tiff'])
 const AUDIO = new Set(['mp3', 'wav', 'ogg', 'oga', 'flac', 'm4a', 'aac', 'opus', 'wma'])
-const VIDEO = new Set(['mp4', 'webm', 'ogv', 'mov', 'm4v', 'mkv', 'avi', 'mpeg', 'mpg', '3gp', 'ts'])
+// `.ts` — это TypeScript, а не MPEG-TS; для видео используем `.m2ts`.
+const VIDEO = new Set(['mp4', 'webm', 'ogv', 'mov', 'm4v', 'mkv', 'avi', 'mpeg', 'mpg', '3gp', 'm2ts'])
 const OFFICE = new Set(['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'rtf'])
 const TEXT = new Set([
   'txt',
@@ -96,11 +97,13 @@ function kindByMime(mime: string): PreviewKind | null {
 }
 
 export function previewKind(name: string, mimeType?: string | null): PreviewKind {
+  const ext = extOf(name)
+  // Браузер присылает для `.ts` MIME video/mp2t — не верим ему и считаем исходником.
+  if (ext === 'ts') return 'text'
   if (mimeType) {
     const k = kindByMime(mimeType)
     if (k) return k
   }
-  const ext = extOf(name)
   if (ext === 'pdf') return 'pdf'
   if (IMAGE.has(ext)) return 'image'
   if (AUDIO.has(ext)) return 'audio'

@@ -254,24 +254,28 @@ async function loadLyrics(t: NodeItem): Promise<void> {
   lyricsLoading.value = true
   lyrics.value = { lines: [], synced: false, source: 'none' }
   try {
-    lyrics.value = await getLyrics(t.id)
+    const result = await getLyrics(t.id)
+    // Пока шёл запрос, могли переключить трек — старый текст не должен перетереть новый.
+    if (track.value?.id !== t.id) return
+    lyrics.value = result
   } catch {
     /* оставляем «не найдено» */
   } finally {
-    lyricsLoading.value = false
+    if (track.value?.id === t.id) lyricsLoading.value = false
   }
 }
 
 function openCover(): void {
   if (!track.value || !coverUrl.value) return
+  const id = track.value.id
   coverDialogOpen.value = true
   if (coverFullUrl.value) return
-  getCoverUrl(track.value.id)
+  getCoverUrl(id)
     .then((u) => {
-      coverFullUrl.value = u
+      if (track.value?.id === id) coverFullUrl.value = u
     })
     .catch(() => {
-      coverFullUrl.value = coverUrl.value
+      if (track.value?.id === id) coverFullUrl.value = coverUrl.value
     })
 }
 
@@ -290,9 +294,12 @@ function showDetails(): void {
   if (track.value) openDetails(track.value)
 }
 
+/** Номер трека: ответы старого запроса не должны подменять текущий stream/обложку. */
+let trackSeq = 0
 watch(
   track,
   async (t) => {
+    const seq = ++trackSeq
     coverDialogOpen.value = false
     if (!t) {
       url.value = ''
@@ -311,13 +318,15 @@ watch(
     if (lyricsOpen.value) loadLyrics(t)
     getThumbUrls([t.id])
       .then((urls) => {
-        coverUrl.value = urls[t.id] || ''
+        if (seq === trackSeq) coverUrl.value = urls[t.id] || ''
       })
       .catch(() => undefined)
     try {
-      url.value = await getStreamUrl(t.id)
+      const streamUrl = await getStreamUrl(t.id)
+      if (seq !== trackSeq) return
+      url.value = streamUrl
     } catch {
-      url.value = ''
+      if (seq === trackSeq) url.value = ''
     }
   },
   { immediate: true }

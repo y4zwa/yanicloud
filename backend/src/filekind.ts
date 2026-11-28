@@ -2,7 +2,8 @@ export type FileKind = 'image' | 'audio' | 'video' | 'pdf' | 'office' | 'text' |
 
 const IMAGE = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif', 'tif', 'tiff'])
 const AUDIO = new Set(['mp3', 'wav', 'ogg', 'oga', 'flac', 'm4a', 'aac', 'opus', 'wma'])
-const VIDEO = new Set(['mp4', 'webm', 'ogv', 'mov', 'm4v', 'mkv', 'avi', 'mpeg', 'mpg', '3gp', 'ts'])
+// `.ts` здесь нет: это почти всегда TypeScript, а не MPEG-TS. Для видео — `.m2ts`.
+const VIDEO = new Set(['mp4', 'webm', 'ogv', 'mov', 'm4v', 'mkv', 'avi', 'mpeg', 'mpg', '3gp', 'm2ts'])
 const OFFICE = new Set(['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'rtf'])
 const TEXT = new Set([
   'txt',
@@ -97,7 +98,7 @@ const MIME: Record<string, string> = {
   mpeg: 'video/mpeg',
   mpg: 'video/mpeg',
   '3gp': 'video/3gpp',
-  ts: 'video/mp2t',
+  m2ts: 'video/mp2t',
   pdf: 'application/pdf',
 }
 
@@ -131,11 +132,14 @@ function classifyByMime(mime: string): { kind: FileKind; mime: string } | null {
 }
 
 export function classify(name: string, mimeType?: string | null): { kind: FileKind; mime: string } {
+  const ext = extOf(name)
+  // Браузер отдаёт для `.ts` MIME video/mp2t, хотя это обычно TypeScript.
+  // Проверяем расширение раньше MIME, иначе исходники открываются как видео.
+  if (ext === 'ts') return { kind: 'text', mime: 'text/plain; charset=utf-8' }
   if (mimeType) {
     const c = classifyByMime(mimeType)
     if (c) return c
   }
-  const ext = extOf(name)
   if (ext === 'pdf') return { kind: 'pdf', mime: 'application/pdf' }
   if (IMAGE.has(ext)) return { kind: 'image', mime: MIME[ext] ?? 'image/*' }
   if (AUDIO.has(ext)) return { kind: 'audio', mime: MIME[ext] ?? 'audio/mpeg' }

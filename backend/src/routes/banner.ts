@@ -85,6 +85,11 @@ function existingBanner(userId: number): { file: string; contentType: string } |
 export async function bannerRoutes(app: FastifyInstance): Promise<void> {
   app.put('/api/banner', { preHandler: requireAuth }, async (req, reply) => {
     const userId = userIdOf(req)
+    // Отсекаем заведомо большой файл до чтения тела: иначе пришлось бы принять весь аплоад.
+    const declared = Number(req.headers['content-length'] ?? 0)
+    if (Number.isFinite(declared) && declared > MAX_BANNER_BYTES + 1024 * 1024) {
+      return fail(reply, 413, 'Файл больше 25 МБ')
+    }
     const parts = req.parts()
     let buf: Buffer | null = null
     for await (const part of parts) {
@@ -95,7 +100,11 @@ export async function bannerRoutes(app: FastifyInstance): Promise<void> {
         const b = chunk as Buffer
         chunks.push(b)
         size += b.length
-        if (size > MAX_BANNER_BYTES) break
+        if (size > MAX_BANNER_BYTES) {
+          // Дочитываем остаток в никуда, чтобы не рвать соединение на середине multipart.
+          part.file.resume()
+          break
+        }
       }
       if (size <= MAX_BANNER_BYTES) buf = Buffer.concat(chunks)
       break
@@ -121,11 +130,15 @@ export async function bannerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/banner', async (req, reply) => {
     let userId: number | null = null
+    let mediaTv: number | null = null
     const t = (req.query as any)?.t
     if (t) {
       try {
         const payload = app.jwt.verify(t) as any
-        if (payload?.kind === 'banner') userId = Number(payload.sub)
+        if (payload?.kind === 'banner') {
+          userId = Number(payload.sub)
+          mediaTv = Number(payload.tv ?? 0)
+        }
       } catch {
         /* ignore */
       }
@@ -139,7 +152,11 @@ export async function bannerRoutes(app: FastifyInstance): Promise<void> {
     }
     if (!userId) return fail(reply, 401, 'Unauthorized')
 
-    const row = db.prepare('SELECT banner FROM users WHERE id = ?').get(userId) as any
+    const row = db.prepare('SELECT banner, token_version FROM users WHERE id = ?').get(userId) as any
+    // Медиа-токен отзывается вместе с сессией: смена пароля увеличивает token_version.
+    if (mediaTv !== null && mediaTv !== Number(row?.token_version ?? 0)) {
+      return fail(reply, 401, 'Unauthorized')
+    }
     const banner = existingBanner(userId)
     if (!row?.banner || !banner) return fail(reply, 404, 'Баннер не найден')
     reply.header('Content-Type', banner.contentType)
@@ -175,14 +192,19 @@ export async function bannerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/banner-url', { preHandler: requireAuth }, async (req) => {
     const userId = userIdOf(req)
     const row = db
-      .prepare('SELECT banner, banner_fit, banner_position, banner_zoom, banner_crop FROM users WHERE id = ?')
+      .prepare(
+        'SELECT banner, banner_fit, banner_position, banner_zoom, banner_crop, token_version FROM users WHERE id = ?'
+      )
       .get(userId) as any
     const fit = normalizeBannerFit(row?.banner_fit)
     const position = normalizeBannerPosition(row?.banner_position)
     const zoom = normalizeBannerZoom(row?.banner_zoom)
     const crop = normalizeBannerCrop(row?.banner_crop)
     if (!row?.banner || !existingBanner(userId)) return { url: null, fit, position, zoom, crop }
-    const token = app.jwt.sign({ sub: String(userId), kind: 'banner' }, { expiresIn: '12h' })
+    const token = app.jwt.sign(
+      { sub: String(userId), kind: 'banner', tv: Number(row?.token_version ?? 0) },
+      { expiresIn: '12h' }
+    )
     return { url: `/api/banner?t=${token}`, fit, position, zoom, crop }
   })
 }

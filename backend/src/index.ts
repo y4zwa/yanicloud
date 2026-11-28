@@ -146,6 +146,17 @@ export function buildApp() {
   // старый адрес: у кого-то он уже закеширован, отдаём то же самое вместо HTML
   app.get('/favicon.svg', favicon)
 
+  // Кеш иконок ограничен: цвет приходит из ?c= или cookie, то есть от любого клиента.
+  // Без лимита тысячи уникальных оттенков навсегда оседали бы в памяти вместе с растрами.
+  const ICON_CACHE_LIMIT = 32
+  function rememberIcon<T>(cache: Map<string, T>, key: string, value: T): void {
+    if (!cache.has(key) && cache.size >= ICON_CACHE_LIMIT) {
+      const oldest = cache.keys().next().value
+      if (oldest !== undefined) cache.delete(oldest)
+    }
+    cache.set(key, value)
+  }
+
   // PNG того же облака: Firefox и ярлыки Windows охотнее берут растр, чем SVG.
   const iconPngCache = new Map<string, Buffer>()
   app.get('/icon.png', async (req: any, reply: any) => {
@@ -159,7 +170,7 @@ export function buildApp() {
         .resize(size, size)
         .png()
         .toBuffer()
-      iconPngCache.set(key, png)
+      rememberIcon(iconPngCache, key, png)
     }
     reply.type('image/png')
     reply.header('Cache-Control', fromQuery ? 'public, max-age=31536000, immutable' : 'no-cache')
@@ -205,7 +216,7 @@ export function buildApp() {
         )
       )
       ico = buildIco(pngs, sizes)
-      icoCache.set(key, ico)
+      rememberIcon(icoCache, key, ico)
     }
     reply.type('image/vnd.microsoft.icon')
     reply.header('Cache-Control', fromQuery ? 'public, max-age=31536000, immutable' : 'no-cache')

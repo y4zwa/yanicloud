@@ -111,6 +111,7 @@ function switchMode(next: Mode): void {
 }
 
 async function submit(): Promise<void> {
+  if (loading.value) return
   if (!username.value || !password.value) return
   loading.value = true
   error.value = ''

@@ -12,6 +12,8 @@ services:
       - DEFAULT_QUOTA_BYTES=75161927680
       - TRASH_RETENTION_DAYS=30
       - REGISTRATION_ENABLED=false
+      # имя в виджете мониторинга; в контейнере os.hostname() — это ID контейнера
+      - SERVER_NAME=debian
     volumes:
       - ./data:/data
       - /mnt:/mnt

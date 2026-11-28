@@ -4,7 +4,7 @@
       <div>
         <h1 class="text-h3 font-weight-medium mb-4 text-on-surface">Корзина</h1>
         <p class="text-title-medium text-on-surface-variant">
-          Файлы и папки хранятся здесь 30 дней, а затем удаляются навсегда.
+          Файлы и папки хранятся здесь ограниченное время, после чего удаляются навсегда.
         </p>
       </div>
       <v-btn
@@ -78,6 +78,21 @@
       </div>
     </v-dialog>
 
+    <v-dialog v-model="deleteDialog" max-width="440">
+      <div class="m3-dialog">
+        <div class="text-h6 font-weight-medium text-on-surface mb-4">Удалить навсегда?</div>
+        <p class="text-title-medium text-on-surface-variant mb-6">
+          «{{ deleteTarget?.name }}» будет удалён безвозвратно. Это действие нельзя отменить.
+        </p>
+        <div class="d-flex justify-end gap-4">
+          <v-btn variant="text" class="text-none" @click="deleteDialog = false">Отмена</v-btn>
+          <v-btn color="error" rounded="pill" class="text-none font-weight-medium" @click="doRemovePermanent">
+            Удалить
+          </v-btn>
+        </div>
+      </div>
+    </v-dialog>
+
     <v-snackbar v-model="snackbar" :color="snackColor" timeout="3000" rounded="pill">
       {{ snackText }}
     </v-snackbar>
@@ -93,6 +108,8 @@ const items = ref<NodeItem[]>([])
 const loading = ref(true)
 const refreshedOnce = ref(false)
 const confirmDialog = ref(false)
+const deleteDialog = ref(false)
+const deleteTarget = ref<NodeItem | null>(null)
 const snackbar = ref(false)
 const snackText = ref('')
 const snackColor = ref('primary')
@@ -125,9 +142,18 @@ async function restore(file: NodeItem): Promise<void> {
   }
 }
 
-async function removePermanent(file: NodeItem): Promise<void> {
+function removePermanent(file: NodeItem): void {
+  deleteTarget.value = file
+  deleteDialog.value = true
+}
+
+async function doRemovePermanent(): Promise<void> {
+  const target = deleteTarget.value
+  if (!target) return
   try {
-    await deleteNodePermanent(file.id)
+    await deleteNodePermanent(target.id)
+    deleteDialog.value = false
+    deleteTarget.value = null
     await load()
   } catch (e) {
     notify(e instanceof ApiError ? e.message : 'Ошибка', 'error')

@@ -735,6 +735,17 @@ img {
 .m3-file-preview { height: 180px; width: 100%; }
 .m3-folder-card { min-width: 300px; width: 300px; height: 260px; }
 
+/* Открыта панель текста песни — колонка уже. Карточки не меняем в размере:
+   вместо этого чуть плотнее отступы и промежутки, чтобы в ряд влезало четыре.
+   Само перестроение ряда анимируется FLIP'ом в FilesView. */
+.m3-main-content.with-lyrics .m3-container {
+  padding-left: 32px;
+  padding-right: 32px;
+}
+.m3-main-content.with-lyrics .m3-files-grid {
+  gap: 16px !important;
+}
+
 /* 5. DRAG AND DROP */
 .m3-drag-overlay { position: fixed; inset: 0; z-index: 9999; }
 .m3-drag-scrim { position: absolute; inset: 0; background-color: rgba(0, 0, 0, 0.6); }

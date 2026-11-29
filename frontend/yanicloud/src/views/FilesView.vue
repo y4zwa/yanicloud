@@ -324,7 +324,7 @@
         <div class="m3-section-header d-flex align-center mb-6">
           <h2 class="text-h5 font-weight-bold text-on-surface">Файлы</h2>
         </div>
-        <div class="d-flex flex-wrap gap-6 pb-12">
+        <div class="m3-files-grid d-flex flex-wrap gap-6 pb-12">
           <FileCard
             v-for="(file, i) in files"
             :key="file.id"
@@ -441,12 +441,13 @@
   </div>
 </template>
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { pendingFolder, homeRequest } from '@/store/nav'
 import { openPreview } from '@/store/preview'
 import { openDetails } from '@/store/details'
 import { playTrack } from '@/store/player'
 import { startPinDrag, endPinDrag, draggingPin } from '@/store/pins'
+import { lyricsOpen } from '@/store/lyrics'
 import { draggedNode, draggedItems, isCardDragging, beginCardDrag, endCardDrag, DRAG_OPEN_DELAY } from '@/store/dnd'
 import { currentUser } from '@/store/auth'
 import FileCard from '@/components/FileCard.vue'
@@ -1622,6 +1623,59 @@ function handleGoHome(): void {
 }
 watch(pendingFolder, () => handlePendingFolder())
 watch(homeRequest, () => handleGoHome())
+
+/* ── Плавная перестройка сетки (FLIP) ────────────────────────────────────
+   Открыли/закрыли текст песни — колонка меняет ширину, и в ряду становится
+   четыре карточки вместо пяти (или наоборот). Вместо мгновенного перескока
+   запоминаем позиции до перестроения и переезжаем на новые. */
+let flipClearTimer = 0
+function readCardRects(): Map<string, DOMRect> {
+  const rects = new Map<string, DOMRect>()
+  rootEl.value?.querySelectorAll<HTMLElement>('[data-node-id]').forEach((el) => {
+    const id = el.dataset.nodeId
+    if (id) rects.set(id, el.getBoundingClientRect())
+  })
+  return rects
+}
+function clearFlipStyles(): void {
+  rootEl.value?.querySelectorAll<HTMLElement>('[data-node-id]').forEach((el) => {
+    el.style.transition = ''
+    el.style.translate = ''
+  })
+}
+function animateCardsFrom(before: Map<string, DOMRect>): void {
+  window.clearTimeout(flipClearTimer)
+  const cards = rootEl.value?.querySelectorAll<HTMLElement>('[data-node-id]')
+  if (!cards?.length) return
+  cards.forEach((el) => {
+    const id = el.dataset.nodeId
+    const prev = id ? before.get(id) : null
+    if (!prev) return
+    const now = el.getBoundingClientRect()
+    const dx = prev.left - now.left
+    const dy = prev.top - now.top
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return
+    el.style.transition = 'none'
+    el.style.translate = `${dx}px ${dy}px`
+  })
+  requestAnimationFrame(() => {
+    cards.forEach((el) => {
+      if (!el.style.translate) return
+      el.style.transition = 'translate 0.42s var(--m3-ease-decelerate)'
+      el.style.translate = '0px 0px'
+    })
+    flipClearTimer = window.setTimeout(clearFlipStyles, 470)
+  })
+}
+watch(
+  lyricsOpen,
+  async () => {
+    const before = readCardRects()
+    await nextTick()
+    requestAnimationFrame(() => animateCardsFrom(before))
+  },
+  { flush: 'sync' }
+)
 /** Внешнее перетаскивание отменено (Esc, уход из окна) — убираем оверлей загрузки. */
 function onWindowDragEnd(): void {
   if (!isCardDragging.value && !draggingPin.value) dragOver.value = false
@@ -1635,6 +1689,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('dragend', onWindowDragEnd)
   window.removeEventListener('drop', onWindowDragEnd)
+  window.clearTimeout(flipClearTimer)
   cancelAnimationFrame(percentRaf)
   onMarqueeUp()
   cleanupPinDragState()

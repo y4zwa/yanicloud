@@ -291,7 +291,12 @@ textarea:focus-visible,
 select:focus-visible,
 .v-field__input:focus-visible,
 .v-field input:focus-visible,
-.v-field textarea:focus-visible {
+.v-field textarea:focus-visible,
+/* у ползунков (громкость, прогресс) рамка выходит квадратной вокруг круглого
+   бегунка — Vuetify рисует свой ореол, глобальное кольцо там лишнее */
+.v-slider input:focus-visible,
+.v-slider .v-slider-thumb:focus-visible,
+.v-slider-thumb:focus-visible {
   outline: none;
   box-shadow: none;
 }

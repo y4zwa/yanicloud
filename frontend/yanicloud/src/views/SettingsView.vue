@@ -223,22 +223,8 @@
           <span class="text-title-medium text-on-surface-variant">Диск</span>
           <span class="text-title-medium text-on-surface">{{ formatBytes(settings.diskTotal - settings.diskFree) }} из {{ formatBytes(settings.diskTotal) }}</span>
         </div>
-        <v-progress-linear :model-value="diskPercent" color="primary" height="8" rounded></v-progress-linear>
+        <WavyProgress :value="diskPercent" :shape="progressStyle" label="Диск" />
         <div class="text-body-2 text-on-surface-variant mt-2">Свободно {{ formatBytes(settings.diskFree) }}</div>
-      </div>
-
-      <div class="d-flex align-center gap-6 mb-6">
-        <v-text-field
-          v-model="defaultQuotaInput"
-          label="Квота по умолчанию, ГБ (0 — безлимит)"
-          type="number"
-          variant="outlined"
-          hide-details
-          style="max-width: 280px"
-        ></v-text-field>
-        <v-btn color="primary-container" rounded="pill" class="text-none font-weight-medium" :loading="savingSettings" @click="saveStorageSettings">
-          <span class="text-on-primary-container">Сохранить</span>
-        </v-btn>
       </div>
 
       <div class="mb-6">
@@ -271,15 +257,27 @@
         </div>
       </div>
 
-      <v-text-field
-        v-model="storageDirInput"
-        label="Путь к хранилищу (вручную)"
-        variant="outlined"
-        hide-details
-        class="mb-3"
-      ></v-text-field>
+      <div class="d-flex align-center gap-4 mb-2">
+        <v-text-field
+          v-model="storageDirInput"
+          label="Путь к хранилищу (вручную)"
+          variant="outlined"
+          hide-details
+          class="flex-grow-1"
+        ></v-text-field>
+        <v-btn
+          color="primary-container"
+          rounded="pill"
+          class="text-none font-weight-medium flex-shrink-0"
+          :loading="savingSettings"
+          @click="saveStorageSettings"
+        >
+          <span class="text-on-primary-container">Сохранить</span>
+        </v-btn>
+      </div>
       <div class="text-body-2 text-on-surface-variant">
         При выборе диска облако автоматически создаст на нём папку <code>YaniCloud</code> и перенесёт файлы.
+        Квота задаётся каждому пользователю отдельно в разделе «Пользователи».
       </div>
     </div>
 
@@ -499,6 +497,7 @@ import {
 } from '@/api'
 import BannerTile from '@/components/BannerTile.vue'
 import BannerCropEditor from '@/components/BannerCropEditor.vue'
+import WavyProgress from '@/components/WavyProgress.vue'
 import type { BannerCrop, BannerFit, BannerInfo, BannerPosition } from '@/utils/banner'
 import { formatBannerCrop, parseBannerCrop } from '@/utils/banner'
 import { currentUser, setUser } from '@/store/auth'
@@ -671,7 +670,6 @@ function resetBannerFrame(): void {
   bannerDraftZoom.value = 1
 }
 
-const defaultQuotaInput = ref('')
 const storageDirInput = ref('')
 const savingSettings = ref(false)
 
@@ -863,7 +861,6 @@ async function load(): Promise<void> {
     users.value = u
     settings.value = s
     disks.value = d
-    defaultQuotaInput.value = bytesToGb(s.defaultQuota)
     storageDirInput.value = s.storageDir
     // подхватываем активные/завершённые переносы из списка пользователей
     for (const usr of users.value as any[]) {
@@ -906,14 +903,11 @@ async function toggleLyrics(value: boolean | null): Promise<void> {
   }
 }
 
-async function saveStorageSettings(): Promise<void> {  savingSettings.value = true
+async function saveStorageSettings(): Promise<void> {
+  savingSettings.value = true
   try {
-    const s = await adminUpdateSettings({
-      defaultQuota: gbToBytes(defaultQuotaInput.value),
-      storageDir: storageDirInput.value,
-    })
+    const s = await adminUpdateSettings({ storageDir: storageDirInput.value })
     settings.value = s
-    defaultQuotaInput.value = bytesToGb(s.defaultQuota)
     storageDirInput.value = s.storageDir
     notify('Настройки сохранены')
   } catch (e) {

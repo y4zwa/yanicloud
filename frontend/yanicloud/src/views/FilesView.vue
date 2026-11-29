@@ -1,6 +1,9 @@
 <template>
   <div
     class="m3-container nunito-scope"
+    :class="{ 'is-selecting': isSelecting }"
+    ref="rootEl"
+    @mousedown="onContainerMouseDown"
     @dragover="onDragOver"
     @dragleave="onDragLeave"
     @drop="onDrop"
@@ -174,7 +177,7 @@
           color="primary"
           size="large"
           class="mr-2"
-          :class="{ 'm3-drop-target-ring': isInternalCardDragging && stack.length > 1 }"
+          :class="{ 'm3-drag-path': isInternalCardDragging && dragOverCrumbIndex === stack.length - 2 }"
           @click="goUp"
           @dragenter.prevent="onBackDragEnter"
           @dragover.prevent="onBackDragOver"
@@ -188,7 +191,7 @@
               variant="text"
               color="on-surface-variant"
               class="text-none text-title-medium font-weight-semibold"
-              :class="{ 'm3-drop-target-ring': isInternalCardDragging && !isLastBreadcrumb(item) && dragOverCrumbIndex === breadcrumbIndex(item) }"
+              :class="{ 'm3-drag-path': dragOverCrumbIndex === breadcrumbIndex(item) }"
               :disabled="isLastBreadcrumb(item)"
               @click="goTo(breadcrumbIndex(item))"
               @dragenter.prevent="onCrumbDragEnter($event, breadcrumbIndex(item))"
@@ -259,7 +262,11 @@
             v-for="(folder, i) in folders"
             :key="folder.id"
             class="m3-card m3-folder-card m3-reveal d-flex flex-column pa-6"
-            :class="{ 'm3-drop-target-ring': isInternalCardDragging && dragOverFolderId === folder.id }"
+            :class="{
+              'is-drop-target': isInternalCardDragging && dragOverFolderId === folder.id,
+              'is-selected': isSelected(folder.id),
+            }"
+            :data-node-id="folder.id"
             :style="{ '--i': Math.min(i, 12) }"
             v-ripple
             draggable="true"
@@ -269,7 +276,7 @@
             @dragover.prevent="onFolderDragOver($event, folder)"
             @dragleave="onFolderDragLeave($event, folder)"
             @drop="onFolderDrop($event, folder)"
-            @click="openFolder(folder)"
+            @click="onCardClick($event, folder)"
           >
             <div class="d-flex justify-space-between align-start mb-6">
               <v-icon :icon="fileIcon(folder)" :color="fileColor(folder)" size="52"></v-icon>
@@ -323,10 +330,13 @@
             :key="file.id"
             :node="file"
             :thumb="thumbUrls[file.id]"
+            :class="{ 'is-selected': isSelected(file.id) }"
+            :data-node-id="file.id"
             :style="{ '--i': Math.min(i, 12) }"
             draggable="true"
             @dragstart="onCardDragStart($event, file)"
             @dragend="onCardDragEnd"
+            @click="onCardClick($event, file)"
             @open="openFile(file)"
             @favorite="toggleFavorite(file)"
             @download="download(file)"
@@ -348,10 +358,13 @@
             :node="file"
             :thumb="thumbUrls[file.id]"
             variant="recent"
+            :class="{ 'is-selected': isSelected(file.id) }"
+            :data-node-id="file.id"
             :style="{ '--i': Math.min(i, 12) }"
             draggable="true"
             @dragstart="onCardDragStart($event, file)"
             @dragend="onCardDragEnd"
+            @click="onCardClick($event, file, recent)"
             @open="openFile(file, recent)"
             @download="download(file)"
             @details="openDetails(file)"
@@ -419,6 +432,12 @@
         </div>
       </div>
     </transition>
+    <!-- РАМКА ВЫДЕЛЕНИЯ («резинка», как в Проводнике) -->
+    <div
+      v-if="marquee"
+      class="m3-marquee"
+      :style="{ left: `${marquee.x}px`, top: `${marquee.y}px`, width: `${marquee.w}px`, height: `${marquee.h}px` }"
+    ></div>
   </div>
 </template>
 <script setup lang="ts">
@@ -428,6 +447,7 @@ import { openPreview } from '@/store/preview'
 import { openDetails } from '@/store/details'
 import { playTrack } from '@/store/player'
 import { startPinDrag, endPinDrag, draggingPin } from '@/store/pins'
+import { draggedNode, draggedItems, isCardDragging, beginCardDrag, endCardDrag, DRAG_OPEN_DELAY } from '@/store/dnd'
 import { currentUser } from '@/store/auth'
 import FileCard from '@/components/FileCard.vue'
 import BannerTile from '@/components/BannerTile.vue'
@@ -601,6 +621,242 @@ const breadcrumb = computed(() =>
 )
 const folders = computed(() => items.value.filter((n) => n.type === 'folder'))
 const files = computed(() => items.value.filter((n) => n.type === 'file'))
+
+/* ──────────────────────────────────────────────────────────────────────────
+   ВЫДЕЛЕНИЕ КАК В ПРОВОДНИКЕ
+   — клик по карточке выделяет её, двойной клик открывает;
+   — Ctrl/Cmd+клик — добавить/убрать один элемент;
+   — Shift+клик — выделить диапазон от последнего клика;
+   — протяжка по пустому месту — «резинка», с Ctrl/Shift добавляет к выделению;
+   — Esc снимает выделение, перетаскивание тащит всё выделение целиком.
+   ────────────────────────────────────────────────────────────────────────── */
+const selectedIds = ref<Set<string>>(new Set())
+const selectionAnchor = ref<string | null>(null)
+const marquee = ref<{ x: number; y: number; w: number; h: number } | null>(null)
+const isSelecting = ref(false)
+const rootEl = ref<HTMLElement | null>(null)
+const orderedNodes = computed(() => [...folders.value, ...files.value])
+
+function isSelected(id: string): boolean {
+  return selectedIds.value.has(id)
+}
+function clearSelection(): void {
+  if (!selectedIds.value.size) return
+  selectedIds.value = new Set()
+  selectionAnchor.value = null
+}
+function selectRange(toId: string): boolean {
+  const order = orderedNodes.value
+  const from = order.findIndex((n) => n.id === selectionAnchor.value)
+  const to = order.findIndex((n) => n.id === toId)
+  if (from < 0 || to < 0) return false
+  const [a, b] = from <= to ? [from, to] : [to, from]
+  const next = new Set<string>()
+  for (let i = a; i <= b; i++) next.add(order[i].id)
+  selectedIds.value = next
+  return true
+}
+function onCardClick(e: MouseEvent, node: NodeItem, source?: NodeItem[]): void {
+  // Клик — открыть (привычно для облака). Выделение — Ctrl/Shift+клик или
+  // протяжка по пустому месту.
+  if (e.shiftKey && selectionAnchor.value && selectRange(node.id)) return
+  if (e.ctrlKey || e.metaKey) {
+    const next = new Set(selectedIds.value)
+    if (next.has(node.id)) next.delete(node.id)
+    else next.add(node.id)
+    selectedIds.value = next
+    selectionAnchor.value = node.id
+    return
+  }
+  if (node.type === 'folder') openFolder(node)
+  else openFile(node, source)
+}
+
+/* ── «Резинка»: протяжка по пустому месту ─────────────────────────────── */
+/**
+ * Начало рамки храним в координатах содержимого прокручиваемой области,
+ * а позицию курсора — во вьюпорте. Тогда при прокрутке (колесом или
+ * автоскроллом у края) рамка «прилипает» к содержимому и выделение
+ * пересчитывается, а не висит мёртвым прямоугольником на экране.
+ */
+let marqueeStart: { x: number; y: number } | null = null
+let marqueePointer = { x: 0, y: 0 }
+let marqueeBase: Set<string> = new Set()
+let marqueeActive = false
+let marqueeRaf = 0
+
+/** Ближайший к файлам вертикальный скроллер — основная область контента. */
+function mainScroller(): HTMLElement | null {
+  return (rootEl.value?.closest('.m3-main-content') as HTMLElement | null) ?? null
+}
+
+/* ── Автопрокрутка: общая для «резинки» и для перетаскивания карточки ──── */
+const AUTO_SCROLL_EDGE = 90
+/** Максимальная скорость у самого края, px/сек (не зависит от герцовки монитора). */
+const AUTO_SCROLL_MAX = 700
+/** При перетаскивании карточки чуть быстрее — там ведёшь курсором, а не рамкой. */
+const DRAG_SCROLL_MAX = 1500
+/** Предел шага за один вызов: даже если браузер «замер» на полсекунды, не прыгаем. */
+const AUTO_SCROLL_MAX_STEP = 40
+let autoScrollLast = 0
+/** Сглаженная скорость при перетаскивании, чтобы не было ступенек. */
+let dragVelocity = 0
+
+/**
+ * Плавно прокручивает область файлов, если курсор у верхнего/нижнего края.
+ * Скорость считается от времени, а не «пикселей за кадр», поэтому на 60 / 144 /
+ * 240 Гц движение одинаковое. Шаг за вызов ограничен, чтобы редкие тики
+ * не превращались в рывок. При перетаскивании скорость ещё и сглаживается.
+ */
+function autoScrollToward(
+  pointer: { x: number; y: number },
+  now = performance.now(),
+  maxSpeed = AUTO_SCROLL_MAX
+): boolean {
+  const sc = mainScroller()
+  if (!sc) return false
+  const dt = autoScrollLast && now - autoScrollLast < 200 ? Math.min(100, now - autoScrollLast) : 16.7
+  autoScrollLast = now
+  const r = sc.getBoundingClientRect()
+  let depth = 0
+  if (pointer.y < r.top + AUTO_SCROLL_EDGE) {
+    depth = -(r.top + AUTO_SCROLL_EDGE - pointer.y) / AUTO_SCROLL_EDGE
+  } else if (pointer.y > r.bottom - AUTO_SCROLL_EDGE) {
+    depth = (pointer.y - (r.bottom - AUTO_SCROLL_EDGE)) / AUTO_SCROLL_EDGE
+  }
+  depth = Math.max(-1, Math.min(1, depth))
+  if (!depth) {
+    dragVelocity = 0
+    return false
+  }
+  // Квадратичная кривая — у самой кромки мягкий разгон, дальше быстрее.
+  const target = Math.sign(depth) * depth * depth * maxSpeed
+  let speed = target
+  if (dragScrollSession) {
+    // Плавный разгон/торможение (~60 мс), чтобы движение не дёргалось.
+    dragVelocity += (target - dragVelocity) * (1 - Math.exp(-dt / 60))
+    speed = dragVelocity
+  }
+  let dy = speed * (dt / 1000)
+  dy = Math.max(-AUTO_SCROLL_MAX_STEP, Math.min(AUTO_SCROLL_MAX_STEP, dy))
+  if (dragScrollSession) {
+    const max = Math.max(0, sc.scrollHeight - sc.clientHeight)
+    const next = Math.max(0, Math.min(max, dragScrollOffset + dy))
+    if (next === dragScrollOffset) return false
+    dragScrollOffset = next
+    applyDragOffset()
+    return true
+  }
+  const before = sc.scrollTop
+  sc.scrollTop = before + dy
+  return sc.scrollTop !== before
+}
+
+/**
+ * Клик/протяжка по ползунку прокрутки не должны начинать выделение.
+ * Скроллбар рисуется внутри клиентской области элемента, поэтому проверяем,
+ * попала ли точка в его полосу у любого прокручиваемого предка.
+ */
+function isScrollbarHit(start: Element, e: MouseEvent): boolean {
+  let el: Element | null = start
+  while (el && el !== rootEl.value?.parentElement) {
+    if (el instanceof HTMLElement) {
+      const st = getComputedStyle(el)
+      const canX = /(auto|scroll)/.test(st.overflowX) && el.scrollWidth > el.clientWidth
+      const canY = /(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight
+      if (canX || canY) {
+        const r = el.getBoundingClientRect()
+        const sbX = el.offsetWidth - el.clientWidth - el.clientLeft
+        const sbY = el.offsetHeight - el.clientHeight - el.clientTop
+        const x = e.clientX - r.left
+        const y = e.clientY - r.top
+        if (canX && sbY > 0 && y >= el.clientHeight + el.clientTop) return true
+        if (canY && sbX > 0 && x >= el.clientWidth + el.clientLeft) return true
+      }
+    }
+    el = el.parentElement
+  }
+  return false
+}
+
+/** Пересчитывает рамку и выделение под текущие позицию курсора и скролл. */
+function updateMarquee(): void {
+  if (!marqueeStart) return
+  const sc = mainScroller()
+  const startX = marqueeStart.x - (sc?.scrollLeft ?? 0)
+  const startY = marqueeStart.y - (sc?.scrollTop ?? 0)
+  const x = Math.min(startX, marqueePointer.x)
+  const y = Math.min(startY, marqueePointer.y)
+  const w = Math.abs(marqueePointer.x - startX)
+  const h = Math.abs(marqueePointer.y - startY)
+  // Пока не протянули пару пикселей — рамку не рисуем (иначе остаётся точка).
+  if (!marqueeActive && w < 4 && h < 4) return
+  marqueeActive = true
+  marquee.value = { x, y, w, h }
+  const next = new Set(marqueeBase)
+  rootEl.value?.querySelectorAll<HTMLElement>('[data-node-id]').forEach((card) => {
+    const r = card.getBoundingClientRect()
+    const hit = r.left < x + w && r.right > x && r.top < y + h && r.bottom > y
+    if (hit && card.dataset.nodeId) next.add(card.dataset.nodeId)
+  })
+  selectedIds.value = next
+}
+
+/** Автопрокрутка, когда курсор у верхнего/нижнего края области файлов. */
+function marqueeTick(): void {
+  if (!marqueeStart) return
+  if (autoScrollToward(marqueePointer)) updateMarquee()
+  marqueeRaf = requestAnimationFrame(marqueeTick)
+}
+
+function onContainerMouseDown(e: MouseEvent): void {
+  if (e.button !== 0) return
+  const el = e.target as Element | null
+  if (!el) return
+  // Не начинаем рамку с карточек, кнопок, полей и ползунков прокрутки.
+  if (el.closest('.m3-card, .v-btn, button, input, a, .v-field, .v-menu')) return
+  if (isScrollbarHit(el, e)) return
+  // Гасим браузерное выделение текста ещё до начала протяжки
+  e.preventDefault()
+  window.getSelection()?.removeAllRanges()
+  isSelecting.value = true
+  autoScrollLast = 0
+  const sc = mainScroller()
+  marqueeStart = { x: e.clientX + (sc?.scrollLeft ?? 0), y: e.clientY + (sc?.scrollTop ?? 0) }
+  marqueePointer = { x: e.clientX, y: e.clientY }
+  const additive = e.ctrlKey || e.metaKey || e.shiftKey
+  marqueeBase = additive ? new Set(selectedIds.value) : new Set()
+  marqueeActive = false
+  if (!additive) clearSelection()
+  window.addEventListener('mousemove', onMarqueeMove)
+  window.addEventListener('mouseup', onMarqueeUp)
+  window.addEventListener('blur', onMarqueeUp)
+  // Прокрутка колесом/ползунком во время выделения — рамка едет за содержимым
+  window.addEventListener('scroll', updateMarquee, true)
+  marqueeRaf = requestAnimationFrame(marqueeTick)
+}
+function onMarqueeMove(e: MouseEvent): void {
+  if (!marqueeStart) return
+  marqueePointer = { x: e.clientX, y: e.clientY }
+  updateMarquee()
+}
+function onMarqueeUp(): void {
+  if (!marqueeStart) return
+  marqueeStart = null
+  marquee.value = null
+  marqueeActive = false
+  isSelecting.value = false
+  if (selectedIds.value.size && !selectionAnchor.value) {
+    selectionAnchor.value = orderedNodes.value.find((n) => selectedIds.value.has(n.id))?.id ?? null
+  }
+  if (marqueeRaf) cancelAnimationFrame(marqueeRaf)
+  marqueeRaf = 0
+  window.removeEventListener('mousemove', onMarqueeMove)
+  window.removeEventListener('mouseup', onMarqueeUp)
+  window.removeEventListener('blur', onMarqueeUp)
+  window.removeEventListener('scroll', updateMarquee, true)
+}
+
 const greeting = computed(() => {
   const h = new Date().getHours()
   if (h < 5) return 'Доброй ночи'
@@ -667,17 +923,112 @@ watch(
 /* ──────────────────────────────────────────────────────────────────────────
    DRAG & DROP: ПЕРЕТАСКИВАНИЕ КАРТОЧЕК (ФАЙЛОВ И ПАПОК) МЕЖДУ ПАПКАМИ
    — Чистый скруглённый фантом перетаскивания (без чёрных квадратных углов).
-   — Подсветка боковой панели закрепов ПОЛНОСТЬЮ ОТКЛЮЧЕНА во время
-     обычного перетаскивания карточек — она больше не реагирует на курсор.
-   — Можно бросить карточку на любую папку, любой "хлебный крошка" предка
-     или кнопку "назад", чтобы переместить элемент в соответствующую папку.
+   — Карточку можно бросить на любую папку: она переедет внутрь.
+   — Если подержать карточку над «хлебной крошкой» предка (или над пунктом
+     «Файлы» в боковой панели), этот путь откроется, и перетаскивание
+     продолжится — файл можно будет сразу бросить в нужную папку.
+   — Подсветка боковой панели закрепов полностью убрана: она больше не
+     реагирует на курсор и не может «залипнуть».
    ────────────────────────────────────────────────────────────────────────── */
 let dragGhostCanvas: HTMLCanvasElement | null = null
-let activeDraggedNode: NodeItem | null = null
-let isInternalCardDraggingState = false
-const isInternalCardDragging = computed(() => isInternalCardDraggingState)
+/* Курсор при перетаскивании и таймер автопрокрутки у краёв области файлов.
+   Именно таймер, а не requestAnimationFrame: во время нативного drag браузер
+   притормаживает rAF, и прокрутка шла рывками. */
+let dragPointer = { x: 0, y: 0 }
+let dragScrollTimer = 0
+let dragScrollRaf = 0
+let dragScrollTickAt = 0
+/* Пока держим карточку, у контейнера отключена прокрутка (overflow: clip),
+   а смещение делаем transform'ом. Иначе Chrome во время drag сам крутит
+   контейнер дискретными рывками («телепортирует» страницу), и это не
+   перебить обычным scrollTop. */
+let dragScrollSession = false
+let dragScrollOffset = 0
+let dragViewHost: HTMLElement | null = null
+let dragSavedOverflowY = ''
+let dragSavedPaddingRight = ''
+
+function applyDragOffset(): void {
+  if (!dragViewHost) return
+  dragViewHost.style.transform = dragScrollOffset > 0 ? `translate3d(0, ${-dragScrollOffset}px, 0)` : ''
+}
+function beginDragScrollSession(): void {
+  const sc = mainScroller()
+  if (!sc) return
+  const host = sc.firstElementChild as HTMLElement | null
+  if (!host) return
+  dragScrollSession = true
+  dragVelocity = 0
+  dragScrollOffset = sc.scrollTop
+  dragViewHost = host
+  // Отдельный слой на время перетаскивания — transform не дёргает layout.
+  host.style.willChange = 'transform'
+  dragSavedOverflowY = sc.style.overflowY
+  dragSavedPaddingRight = sc.style.paddingRight
+  // При clip полоса прокрутки исчезает — компенсируем её ширину отступом,
+  // чтобы карточки не дёрнулись вбок.
+  const sbw = Math.max(0, sc.offsetWidth - sc.clientWidth - sc.clientLeft)
+  sc.style.overflowY = 'clip'
+  if (sbw) sc.style.paddingRight = `${sbw}px`
+  applyDragOffset()
+}
+function endDragScrollSession(): void {
+  if (!dragScrollSession) return
+  dragScrollSession = false
+  const sc = mainScroller()
+  const offset = dragScrollOffset
+  if (dragViewHost) {
+    dragViewHost.style.transform = ''
+    dragViewHost.style.willChange = ''
+  }
+  dragViewHost = null
+  if (sc) {
+    sc.style.overflowY = dragSavedOverflowY
+    sc.style.paddingRight = dragSavedPaddingRight
+    sc.scrollTop = offset
+  }
+  dragSavedOverflowY = ''
+  dragSavedPaddingRight = ''
+}
+function onWindowDragOver(e: DragEvent): void {
+  dragPointer = { x: e.clientX, y: e.clientY }
+  if (isCardDragging.value) autoScrollToward(dragPointer, performance.now(), DRAG_SCROLL_MAX)
+}
+/** Прокрутка привязана к кадрам — так же плавно, как «резинка». */
+function dragScrollFrame(now: number): void {
+  dragScrollRaf = 0
+  if (!isCardDragging.value) return
+  dragScrollTickAt = now
+  autoScrollToward(dragPointer, now, DRAG_SCROLL_MAX)
+  dragScrollRaf = requestAnimationFrame(dragScrollFrame)
+}
+function startDragScroll(): void {
+  stopDragScroll()
+  dragScrollTickAt = 0
+  dragScrollRaf = requestAnimationFrame(dragScrollFrame)
+  // Страховка: если браузер во время нативного drag редко зовёт rAF,
+  // подстраховываемся таймером (шаг всё равно считается по времени).
+  dragScrollTimer = window.setInterval(() => {
+    if (!isCardDragging.value) {
+      stopDragScroll()
+      return
+    }
+    if (performance.now() - dragScrollTickAt < 40) return
+    autoScrollToward(dragPointer, performance.now(), DRAG_SCROLL_MAX)
+  }, 16)
+}
+function stopDragScroll(): void {
+  if (dragScrollRaf) cancelAnimationFrame(dragScrollRaf)
+  dragScrollRaf = 0
+  if (dragScrollTimer) window.clearInterval(dragScrollTimer)
+  dragScrollTimer = 0
+}
+const isInternalCardDragging = computed(() => isCardDragging.value)
 const dragOverFolderId = ref<string | null>(null)
 const dragOverCrumbIndex = ref<number | null>(null)
+/* Таймер «подержал над путём — он открылся» */
+let openPathTimer = 0
+let openPathIndex: number | null = null
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -706,7 +1057,7 @@ function drawRoundedRect(
  * к DOM перед setDragImage и отключение сразу после старта перетаскивания
  * полностью устраняет этот артефакт.
  */
-function buildCleanDragGhost(cardEl: HTMLElement, node: NodeItem): HTMLCanvasElement {
+function buildCleanDragGhost(cardEl: HTMLElement, node: NodeItem, count = 1): HTMLCanvasElement {
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
   const w = 220
   const h = 148
@@ -743,6 +1094,19 @@ function buildCleanDragGhost(cardEl: HTMLElement, node: NodeItem): HTMLCanvasEle
     rootStyle.getPropertyValue('--md-sys-color-on-surface-variant').trim() || '#cac4d0'
   // Скруглённая плашка карточки — заливаем ТОЛЬКО сам путь, углы остаются
   // полностью прозрачными (canvas создаётся с alpha: true и предварительно очищается).
+  // Если тащим несколько элементов — рисуем стопку и счётчик, чтобы было видно,
+  // что поедет не одна карточка.
+  if (count > 1) {
+    ctx.save()
+    ctx.globalAlpha = 0.45
+    drawRoundedRect(ctx, 12, 12, w - 12, h - 12, radius)
+    ctx.fillStyle = bg
+    ctx.fill()
+    ctx.globalAlpha = 0.72
+    drawRoundedRect(ctx, 6, 6, w - 6, h - 6, radius)
+    ctx.fill()
+    ctx.restore()
+  }
   drawRoundedRect(ctx, 0, 0, w, h, radius)
   ctx.save()
   ctx.clip()
@@ -786,8 +1150,30 @@ function buildCleanDragGhost(cardEl: HTMLElement, node: NodeItem): HTMLCanvasEle
   // Подпись количества элементов или типа
   ctx.fillStyle = textVariant
   ctx.font = '500 14px "Nunito", sans-serif'
-  const sub = node.type === 'folder' ? `${node.items ?? 0} элементов` : 'Файл'
+  const sub =
+    count > 1
+      ? `Выбрано: ${count}`
+      : node.type === 'folder'
+        ? `${node.items ?? 0} элементов`
+        : 'Файл'
   ctx.fillText(sub, 22, 124)
+  // Счётчик перетаскиваемых элементов
+  if (count > 1) {
+    const cx = w - 30
+    const cy = 30
+    ctx.beginPath()
+    ctx.arc(cx, cy, 19, 0, Math.PI * 2)
+    ctx.fillStyle = primary
+    ctx.fill()
+    ctx.fillStyle =
+      rootStyle.getPropertyValue('--md-sys-color-on-primary').trim() || '#381e72'
+    ctx.font = '800 16px "Nunito", sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(count > 99 ? '99+' : String(count), cx, cy + 1)
+    ctx.textAlign = 'start'
+    ctx.textBaseline = 'alphabetic'
+  }
   return dragGhostCanvas
 }
 function detachDragGhost(): void {
@@ -796,60 +1182,155 @@ function detachDragGhost(): void {
   }
 }
 function cleanupPinDragState(): void {
-  isInternalCardDraggingState = false
-  activeDraggedNode = null
+  endCardDrag()
   dragOverFolderId.value = null
   dragOverCrumbIndex.value = null
+  clearOpenPathTimer()
+  stopDragScroll()
+  endDragScrollSession()
   if (draggingPin.value) {
     endPinDrag()
   }
   detachDragGhost()
   window.removeEventListener('dragend', cleanupPinDragState, true)
-  window.removeEventListener('drop', cleanupPinDragState, true)
+  window.removeEventListener('drop', cleanupPinDragState)
   window.removeEventListener('mouseup', cleanupPinDragState, true)
   window.removeEventListener('blur', cleanupPinDragState)
   window.removeEventListener('mousemove', onWindowMouseMoveVerifyDrag, true)
+  window.removeEventListener('dragover', onWindowDragOver, true)
 }
 function onWindowMouseMoveVerifyDrag(e: MouseEvent): void {
-  if (e.buttons === 0 && isInternalCardDraggingState) {
+  if (e.buttons === 0 && isCardDragging.value) {
     cleanupPinDragState()
   }
 }
 function onCardDragStart(e: DragEvent, node: NodeItem): void {
-  isInternalCardDraggingState = true
-  activeDraggedNode = node
+  // Тащим всё выделение, если тянем один из выделенных элементов.
+  if (!selectedIds.value.has(node.id)) {
+    selectedIds.value = new Set([node.id])
+    selectionAnchor.value = node.id
+  }
+  const payload = orderedNodes.value.filter((n) => selectedIds.value.has(n.id))
+  beginCardDrag(node, payload)
   // Заполняем dataTransfer так же, как это делает startPinDrag (чтобы внешние
   // обработчики, ожидающие определённый формат dataTransfer, продолжали работать),
   // но сразу откатываем «пиновое» состояние — боковая панель закрепов НЕ должна
-  // подсвечиваться серым просто потому, что пользователь перетаскивает карточку
-  // по экрану. Подсветка больше нигде ниже не включается.
+  // реагировать на перетаскивание карточки.
   startPinDrag(e, node)
   endPinDrag()
   // Ставим чистый скруглённый фантом без чёрных квадратных углов и без круга ripple
   const cardEl = e.currentTarget as HTMLElement | null
   if (cardEl && e.dataTransfer) {
     e.dataTransfer.effectAllowed = 'move'
-    const ghost = buildCleanDragGhost(cardEl, node)
+    const ghost = buildCleanDragGhost(cardEl, node, Math.max(payload.length, 1))
     e.dataTransfer.setDragImage(ghost, 36, 36)
   }
   window.addEventListener('dragend', cleanupPinDragState, true)
-  window.addEventListener('drop', cleanupPinDragState, true)
+  // ВАЖНО: обработчик drop — в фазе всплытия и БЕЗ capture. Иначе он срабатывал
+  // раньше onFolderDrop/onCrumbDrop, обнулял состояние перетаскивания, и перенос
+  // в папку молча отменялся.
+  window.addEventListener('drop', cleanupPinDragState)
   window.addEventListener('mouseup', cleanupPinDragState, true)
   window.addEventListener('blur', cleanupPinDragState)
   window.addEventListener('mousemove', onWindowMouseMoveVerifyDrag, true)
+  // Плавная автопрокрутка при подтаскивании карточки к краю — та же, что
+  // в «резинке». Позицию курсора берём из dragover (mousemove при drag молчит).
+  dragPointer = { x: e.clientX, y: e.clientY }
+  autoScrollLast = 0
+  window.addEventListener('dragover', onWindowDragOver, true)
+  beginDragScrollSession()
+  startDragScroll()
 }
 function onCardDragEnd(): void {
   cleanupPinDragState()
 }
+/** Что тащим: всё выделение (если тянули из него) или одну карточку. */
+function dragPayload(): NodeItem[] {
+  if (draggedItems.value.length) return [...draggedItems.value]
+  return draggedNode.value ? [draggedNode.value] : []
+}
+/** Папка-цель не может быть тем, что мы тащим (в том числе частью выделения). */
+function isDraggedTarget(id: string): boolean {
+  if (draggedNode.value?.id === id) return true
+  return draggedItems.value.some((n) => n.id === id)
+}
+/**
+ * Переносит всё, что тянут, в targetId. Элементы, которые уже там, и саму
+ * цель пропускает; ошибка по одному не отменяет перенос остальных.
+ */
+async function moveDraggedTo(
+  items: NodeItem[],
+  targetId: string | null,
+  targetName?: string | null,
+  forbidId?: string | null
+): Promise<void> {
+  const list = items.filter((n) => n.parentId !== targetId && n.id !== targetId && n.id !== forbidId)
+  if (!list.length) return
+  let moved = 0
+  let movedName = ''
+  let error = ''
+  for (const item of list) {
+    try {
+      await moveNode(item.id, targetId)
+      moved++
+      movedName = item.name
+    } catch (err) {
+      error = err instanceof ApiError ? err.message : 'Не удалось переместить элемент'
+    }
+  }
+  if (moved > 0) {
+    if (moved === 1) {
+      notify(targetName ? `«${movedName}» перемещено в «${targetName}»` : `«${movedName}» перемещено`)
+    } else {
+      notify(targetName ? `Перемещено элементов: ${moved} → «${targetName}»` : `Перемещено элементов: ${moved}`)
+    }
+    clearSelection()
+    await load()
+  } else if (error) {
+    notify(error, 'error')
+  }
+}
+/* ── Открытие пути, над которым держат карточку ─────────────────────────
+   Навигация по SPA не прерывает нативное перетаскивание: dataTransfer
+   остаётся живым, поэтому после открытия папки карточку можно бросить
+   на любую папку внутри неё. ─────────────────────────────────────────── */
+function clearOpenPathTimer(): void {
+  if (openPathTimer) {
+    window.clearTimeout(openPathTimer)
+    openPathTimer = 0
+  }
+  openPathIndex = null
+}
+function scheduleOpenPath(index: number): void {
+  if (!isCardDragging.value) return
+  if (index < 0 || index >= stack.value.length - 1) return
+  if (openPathTimer && openPathIndex === index) return
+  clearOpenPathTimer()
+  openPathIndex = index
+  openPathTimer = window.setTimeout(() => {
+    openPathTimer = 0
+    openPathIndex = null
+    if (!isCardDragging.value) return
+    dragOverFolderId.value = null
+    dragOverCrumbIndex.value = null
+    goTo(index)
+  }, DRAG_OPEN_DELAY)
+}
 /* ── Перемещение элемента внутрь папки ───────────────────────────────── */
 function onFolderDragEnter(e: DragEvent, folder: NodeItem): void {
-  if (!isInternalCardDraggingState || !activeDraggedNode) return
-  if (activeDraggedNode.id === folder.id) return
+  if (!isCardDragging.value) return
+  if (isDraggedTarget(folder.id)) return
   dragOverFolderId.value = folder.id
 }
 function onFolderDragOver(e: DragEvent, folder: NodeItem): void {
-  if (!isInternalCardDraggingState || !activeDraggedNode) return
-  if (activeDraggedNode.id === folder.id) return
+  if (!isCardDragging.value) return
+  if (isDraggedTarget(folder.id)) {
+    // Цель — сама перетаскиваемая карточка: показываем «нельзя» и не даём
+    // контейнеру перебить эффект на «move».
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'none'
+    e.stopPropagation()
+    return
+  }
   if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
   dragOverFolderId.value = folder.id
 }
@@ -859,55 +1340,50 @@ function onFolderDragLeave(e: DragEvent, folder: NodeItem): void {
 async function onFolderDrop(e: DragEvent, folder: NodeItem): Promise<void> {
   e.preventDefault()
   e.stopPropagation()
-  const dragged = activeDraggedNode
-  const wasInternal = isInternalCardDraggingState
+  const wasInternal = isCardDragging.value
+  const invalidTarget = isDraggedTarget(folder.id)
+  const items = dragPayload()
   cleanupPinDragState()
-  if (!wasInternal || !dragged || dragged.id === folder.id) return
-  try {
-    await moveNode(dragged.id, folder.id)
-    notify(`«${dragged.name}» перемещено в «${folder.name}»`)
-    await load()
-  } catch (err) {
-    notify(err instanceof ApiError ? err.message : 'Не удалось переместить элемент', 'error')
-  }
+  if (!wasInternal) return
+  // Бросили на одну из перетаскиваемых карточек — это отмена, а не «внутрь себя».
+  if (invalidTarget) return
+  await moveDraggedTo(items, folder.id, folder.name, folder.id)
 }
-/* ── Перемещение элемента в родительскую папку через хлебные крошки ───── */
+/* ── Хлебные крошки: короткое перетаскивание = перенос в папку,
+      удержание над крошкой = открыть её и продолжить перетаскивание ──── */
 function onCrumbDragEnter(e: DragEvent, index: number): void {
-  if (!isInternalCardDraggingState) return
+  if (!isCardDragging.value) return
   if (index === stack.value.length - 1) return
   dragOverCrumbIndex.value = index
+  scheduleOpenPath(index)
 }
 function onCrumbDragOver(e: DragEvent, index: number): void {
-  if (!isInternalCardDraggingState) return
+  if (!isCardDragging.value) return
   if (index === stack.value.length - 1) return
   if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
   dragOverCrumbIndex.value = index
+  scheduleOpenPath(index)
 }
 function onCrumbDragLeave(index: number): void {
   if (dragOverCrumbIndex.value === index) dragOverCrumbIndex.value = null
+  if (openPathIndex === index) clearOpenPathTimer()
 }
 async function onCrumbDrop(e: DragEvent, index: number): Promise<void> {
   e.preventDefault()
   e.stopPropagation()
-  const dragged = activeDraggedNode
-  const wasInternal = isInternalCardDraggingState
+  const wasInternal = isCardDragging.value
+  const items = dragPayload()
   cleanupPinDragState()
-  if (!wasInternal || !dragged) return
-  if (index === stack.value.length - 1) return // это и так текущая папка
+  if (!wasInternal) return
   const targetId = stack.value[index]?.id ?? null
-  try {
-    await moveNode(dragged.id, targetId)
-    notify(`«${dragged.name}» перемещено`)
-    await load()
-  } catch (err) {
-    notify(err instanceof ApiError ? err.message : 'Не удалось переместить элемент', 'error')
-  }
+  const targetName = stack.value[index]?.name ?? null
+  await moveDraggedTo(items, targetId, targetName, null)
 }
 function onBackDragEnter(e: DragEvent): void {
-  if (isInternalCardDraggingState && stack.value.length > 1) onCrumbDragEnter(e, stack.value.length - 2)
+  if (isCardDragging.value && stack.value.length > 1) onCrumbDragEnter(e, stack.value.length - 2)
 }
 function onBackDragOver(e: DragEvent): void {
-  if (isInternalCardDraggingState && stack.value.length > 1) onCrumbDragOver(e, stack.value.length - 2)
+  if (isCardDragging.value && stack.value.length > 1) onCrumbDragOver(e, stack.value.length - 2)
 }
 function onBackDragLeave(): void {
   if (stack.value.length > 1) onCrumbDragLeave(stack.value.length - 2)
@@ -925,10 +1401,19 @@ function notify(text: string, color = 'primary'): void {
 let loadSeq = 0
 async function load(): Promise<void> {
   const seq = ++loadSeq
+  // Смена каталога (в том числе «проваливание» по пути во время drag-and-drop)
+  // сбрасывает подсветку целей, но не само перетаскивание.
+  dragOverFolderId.value = null
+  dragOverCrumbIndex.value = null
+  clearOpenPathTimer()
   const folderId = currentFolderId.value
   const folderKey = folderId ?? 'root'
   const isFolderChange = loadedFolderKey.value !== folderKey
-  if (isFolderChange) loading.value = true
+  if (isFolderChange) {
+    loading.value = true
+    // Выделение живёт внутри каталога: при переходе сбрасываем.
+    clearSelection()
+  }
   error.value = ''
   try {
     const list = await listFiles(folderId)
@@ -1084,23 +1569,37 @@ async function upload(files: File[]): Promise<void> {
   }
 }
 function onDragOver(e: DragEvent): void {
-  if (isInternalCardDraggingState || draggingPin.value) return
+  // Перетаскиваем свою карточку — вся область файлов принимает бросок:
+  // отпустил в пустом месте = элемент остаётся в текущей папке.
+  if (isCardDragging.value) {
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+    e.preventDefault()
+    return
+  }
+  if (draggingPin.value) return
   if (e.dataTransfer?.types.includes('Files')) {
     e.preventDefault()
     dragOver.value = true
   }
 }
 function onDragLeave(e: DragEvent): void {
-  if (isInternalCardDraggingState || draggingPin.value) return
+  if (isCardDragging.value || draggingPin.value) return
   if (!e.relatedTarget) dragOver.value = false
 }
 function onDrop(e: DragEvent): void {
   dragOver.value = false
-  if (isInternalCardDraggingState || draggingPin.value) {
-    // Перемещение уже обработано более специфичным обработчиком
-    // (папка / хлебная крошка / кнопка «назад»). Если ни один из них
-    // не сработал (отпустили над пустым местом) — просто сбрасываем состояние.
+  if (draggingPin.value) {
     cleanupPinDragState()
+    return
+  }
+  if (isCardDragging.value) {
+    // Бросок мимо конкретной цели (папка / крошка) — оставляем элементы
+    // в текущей папке.
+    const items = dragPayload()
+    cleanupPinDragState()
+    if (!items.length) return
+    e.preventDefault()
+    void moveDraggedTo(items, currentFolderId.value, stack.value[stack.value.length - 1]?.name ?? null, null)
     return
   }
   e.preventDefault()
@@ -1123,12 +1622,21 @@ function handleGoHome(): void {
 }
 watch(pendingFolder, () => handlePendingFolder())
 watch(homeRequest, () => handleGoHome())
+/** Внешнее перетаскивание отменено (Esc, уход из окна) — убираем оверлей загрузки. */
+function onWindowDragEnd(): void {
+  if (!isCardDragging.value && !draggingPin.value) dragOver.value = false
+}
 onMounted(() => {
+  window.addEventListener('dragend', onWindowDragEnd)
+  window.addEventListener('drop', onWindowDragEnd)
   if (pendingFolder.value) handlePendingFolder()
   else load()
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('dragend', onWindowDragEnd)
+  window.removeEventListener('drop', onWindowDragEnd)
   cancelAnimationFrame(percentRaf)
+  onMarqueeUp()
   cleanupPinDragState()
 })
 </script>
@@ -1376,17 +1884,65 @@ body,
     var(--md-sys-color-surface-container)
   ) !important;
 }
-/* Подсветка допустимой цели для перетаскивания (папка / крошка / кнопка «назад»).
-   Используем тот же радиус скругления, что и у самого элемента — никаких
-   квадратных углов и чёрных рамок. */
-.m3-drop-target-ring {
-  box-shadow: 0 0 0 3px var(--md-sys-color-primary) inset !important;
+/* Выделение (как в Проводнике): акцентная рамка внутри скругления + мягкая заливка */
+.m3-folder-card.is-selected,
+.m3-file-card.is-selected {
   background-color: color-mix(
     in srgb,
-    var(--md-sys-color-primary) 14%,
+    var(--md-sys-color-primary) 18%,
     var(--md-sys-color-surface-container)
   ) !important;
-  border-radius: inherit !important;
+  box-shadow:
+    inset 0 0 0 2px var(--md-sys-color-primary),
+    0 6px 18px rgba(0, 0, 0, 0.22);
+}
+/* Рамка «резинки» при выделении протяжкой */
+.m3-marquee {
+  position: fixed;
+  z-index: 60;
+  pointer-events: none;
+  border: 1px solid var(--md-sys-color-primary);
+  border-radius: 6px;
+  background-color: rgba(var(--md-sys-color-primary-rgb, 208, 188, 255), 0.16);
+}
+/* Имена карточек — интерфейс, а не текст: браузерное выделение не нужно */
+.m3-folder-card,
+.m3-file-card {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.m3-container.is-selecting,
+.m3-container.is-selecting * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+/* Цель переноса — папка «подпрыгивает» пружиной и приподнимается.
+   Никаких обводок и плашек: только движение и мягкий тон акцента. */.m3-folder-card {
+  transition:
+    translate 0.3s var(--m3-ease-spring),
+    scale 0.3s var(--m3-ease-spring),
+    background-color 0.22s var(--m3-ease-standard),
+    box-shadow 0.3s var(--m3-ease-standard);
+}
+.m3-folder-card.is-drop-target {
+  translate: 0 -10px;
+  scale: 1.035;
+  background-color: color-mix(
+    in srgb,
+    var(--md-sys-color-primary) 18%,
+    var(--md-sys-color-surface-container)
+  ) !important;
+  box-shadow: 0 18px 34px rgba(0, 0, 0, 0.34);
+}
+/* Путь («хлебные крошки», кнопка «назад»): лёгкое проседание вместо рамки —
+   так видно, что путь откроется, если задержать на нём карточку. */
+.m3-breadcrumbs .v-btn.m3-drag-path,
+.m3-drag-path {
+  scale: 0.965;
+  color: var(--md-sys-color-primary) !important;
+  transition:
+    scale 0.32s var(--m3-ease-spring),
+    color 0.22s var(--m3-ease-standard);
 }
 .m3-thumb-guard {
   user-select: none;

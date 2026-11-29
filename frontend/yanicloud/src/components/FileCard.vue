@@ -3,7 +3,6 @@
     class="m3-card m3-file-card m3-reveal d-flex flex-column pa-5"
     v-ripple
     draggable="true"
-    @click="emit('open')"
   >
     <div class="m3-thumb-guard" draggable="false">
       <FileThumb :node="node" :thumb="thumb" />
@@ -30,6 +29,8 @@
         </template>
         <v-list density="comfortable" class="nunito-scope">
           <template v-if="variant === 'full'">
+            <v-list-item prepend-icon="mdi-open-in-new" title="Открыть" @click="emit('open')"></v-list-item>
+            <v-divider></v-divider>
             <v-list-item
               :prepend-icon="node.isFavorite ? 'mdi-star-off' : 'mdi-star-outline'"
               :title="node.isFavorite ? 'Убрать из избранного' : 'В избранное'"

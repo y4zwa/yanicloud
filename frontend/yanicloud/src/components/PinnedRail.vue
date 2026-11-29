@@ -1,9 +1,12 @@
 <template>
+  <!--
+    Закрепы принимают drop (перетащил файл на колонку — он закрепился), но
+    НЕ подсвечиваются: раньше серая плашка могла «залипнуть» после отмены
+    перетаскивания и сбивала с толку. Подсветки у этой области больше нет.
+  -->
   <div
     class="pinned-section"
-    :class="{ 'is-over': dragOver }"
-    @dragover.prevent="dragOver = true"
-    @dragleave.prevent="onDragLeave"
+    @dragover.prevent
     @drop.prevent="onDrop"
   >
     <TransitionGroup name="pin" tag="div" class="pinned-items">
@@ -25,7 +28,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, onMounted } from 'vue'
+import { watch, onMounted } from 'vue'
 import { pins, loadPins, unpin, readPinDrag, pin, endPinDrag } from '@/store/pins'
 import { useThumbs } from '@/composables/useThumbs'
 import { fileIcon, fileColor } from '@/utils/format'
@@ -38,14 +41,8 @@ import type { NodeItem } from '@/api'
 const emit = defineEmits<{ (e: 'goto-files'): void }>()
 
 const { thumbUrls, loadThumbs } = useThumbs()
-const dragOver = ref(false)
-
-function onDragLeave(e: DragEvent): void {
-  if (!e.relatedTarget) dragOver.value = false
-}
 
 async function onDrop(e: DragEvent): Promise<void> {
-  dragOver.value = false
   endPinDrag()
   const id = readPinDrag(e)
   if (id) await pin(id)
@@ -76,10 +73,6 @@ onMounted(loadPins)
   flex-direction: column;
   align-items: center;
   margin-top: 28px;
-  transition: background-color 0.2s var(--m3-ease-standard);
-}
-.pinned-section.is-over {
-  background-color: rgba(var(--md-sys-color-primary-rgb, 208, 188, 255), 0.08);
 }
 .pinned-items {
   flex: 1;

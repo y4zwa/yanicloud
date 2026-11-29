@@ -18,7 +18,16 @@
         </div>
 
         <div class="m3-nav-rail__destinations">
-          <div class="m3-nav-item" :class="{ active: currentView === 'files' }" v-ripple @click="switchView('files')">
+          <div
+            class="m3-nav-item"
+            :class="{ active: currentView === 'files', 'is-drop-target': filesNavDragHover }"
+            v-ripple
+            @click="switchView('files')"
+            @dragenter.prevent="onFilesNavDragOver"
+            @dragover.prevent="onFilesNavDragOver"
+            @dragleave="onFilesNavDragLeave"
+            @drop.prevent="onFilesNavDrop"
+          >
             <div class="m3-nav-item__indicator">
               <v-icon icon="mdi-folder" size="28"></v-icon>
             </div>
@@ -146,13 +155,14 @@ import FileDetailsDialog from '@/components/FileDetailsDialog.vue'
 import AudioPlayerBar from '@/components/AudioPlayerBar.vue'
 import PinnedRail from '@/components/PinnedRail.vue'
 import FileThumb from '@/components/FileThumb.vue'
-import { getToken, me, savePreferences, searchFiles, type NodeItem } from '@/api'
+import { getToken, me, savePreferences, searchFiles, moveNode, type NodeItem } from '@/api'
 import { setUser, logout, currentUser, authReady } from '@/store/auth'
 import { requestOpenFolder, requestGoHome } from '@/store/nav'
 import { openPreview } from '@/store/preview'
 import { lyricsOpen } from '@/store/lyrics'
 import { playTrack } from '@/store/player'
 import { startPinDrag, endPinDrag } from '@/store/pins'
+import { draggedNode, draggedItems, isCardDragging, endCardDrag, DRAG_OPEN_DELAY } from '@/store/dnd'
 import { useThumbs } from '@/composables/useThumbs'
 import { isAudio } from '@/utils/preview'
 import { getAccentId, setAccentId, vuetifyThemeColors } from '@/utils/theme'
@@ -220,6 +230,67 @@ function switchView(view: 'files' | 'favorites' | 'trash' | 'settings'): void {
   currentView.value = view
   if (view === 'files') searchQuery.value = ''
 }
+
+/* ── Перетаскивание карточки на «Файлы» в боковой панели ────────────────
+   Быстрый бросок — элемент уезжает в корень. Удержание — открывается
+   главная, и перетаскивание продолжается: файл можно бросить в папку. */
+const filesNavDragHover = ref(false)
+let filesNavTimer = 0
+
+function clearFilesNavTimer(): void {
+  if (filesNavTimer) {
+    window.clearTimeout(filesNavTimer)
+    filesNavTimer = 0
+  }
+}
+
+function onFilesNavDragOver(e: DragEvent): void {
+  if (!isCardDragging.value || currentView.value !== 'files') return
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+  filesNavDragHover.value = true
+  if (filesNavTimer) return
+  if (!draggedNode.value || draggedNode.value.parentId === null) return
+  filesNavTimer = window.setTimeout(() => {
+    filesNavTimer = 0
+    if (!isCardDragging.value) return
+    requestGoHome()
+  }, DRAG_OPEN_DELAY)
+}
+
+function onFilesNavDragLeave(e: DragEvent): void {
+  const el = e.currentTarget as HTMLElement | null
+  if (el && e.relatedTarget && el.contains(e.relatedTarget as Node)) return
+  filesNavDragHover.value = false
+  clearFilesNavTimer()
+}
+
+async function onFilesNavDrop(): Promise<void> {
+  clearFilesNavTimer()
+  filesNavDragHover.value = false
+  const node = draggedNode.value
+  const wasDragging = isCardDragging.value
+  const items = draggedItems.value.length ? [...draggedItems.value] : node ? [node] : []
+  endCardDrag()
+  if (!wasDragging) return
+  for (const item of items) {
+    if (item.parentId === null) continue
+    try {
+      await moveNode(item.id, null)
+    } catch {
+      /* сервер уже мог переместить элемент — не мешаем навигации */
+    }
+  }
+  searchQuery.value = ''
+  currentView.value = 'files'
+  requestGoHome()
+}
+
+watch(isCardDragging, (active) => {
+  if (!active) {
+    filesNavDragHover.value = false
+    clearFilesNavTimer()
+  }
+})
 
 function clearSearch(): void {
   searchQuery.value = ''
@@ -469,10 +540,17 @@ img {
   color: var(--md-sys-color-on-surface-variant);
   transition:
     background-color 0.25s var(--m3-ease-standard),
-    color 0.25s var(--m3-ease-standard);
+    color 0.25s var(--m3-ease-standard),
+    scale 0.3s var(--m3-ease-spring);
 }
 .m3-nav-item:hover .m3-nav-item__indicator { background-color: rgba(var(--md-sys-color-on-surface-rgb, 230, 224, 233), 0.08); }
 .m3-nav-item.active .m3-nav-item__indicator { background-color: var(--md-sys-color-primary-container); color: var(--md-sys-color-on-primary-container); }
+/* Пункт цель во время переноса: подпрыгивает, а не обводится рамкой */
+.m3-nav-item.is-drop-target .m3-nav-item__indicator {
+  background-color: rgba(var(--md-sys-color-primary-rgb, 208, 188, 255), 0.22);
+  color: var(--md-sys-color-primary);
+  scale: 1.12;
+}
 .m3-nav-item__label { font-size: 13px; font-weight: 500; margin-top: 8px; color: var(--md-sys-color-on-surface-variant); transition: color 0.25s var(--m3-ease-standard); }
 .m3-nav-item:hover .m3-nav-item__label { color: var(--md-sys-color-on-surface); }
 .m3-nav-item.active .m3-nav-item__label { color: var(--md-sys-color-on-surface); }
@@ -641,6 +719,10 @@ img {
   scroll-behavior: smooth;
   scrollbar-width: thin;
   scrollbar-color: var(--md-sys-color-outline-variant) transparent;
+  /* сверху оставлено место, чтобы «подпрыгнувшая» при переносе карточка
+     не обрезалась скролл-контейнером (overflow-x: auto режет и по вертикали) */
+  padding-top: 16px;
+  margin-top: -16px;
   padding-bottom: 16px;
   gap: 32px !important;
 }
